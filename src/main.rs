@@ -302,7 +302,7 @@ fn resolve_object(document: &Document, object: &Object) -> Result<Object> {
 fn number(document: &Document, object: &Object) -> Result<f64> {
     match resolve_object(document, object)? {
         Object::Integer(value) => Ok(value as f64),
-        Object::Real(value) => Ok(value as f64),
+        Object::Real(value) => Ok(value),
         other => Err(format!("expected PDF number, got {other:?}").into()),
     }
 }
