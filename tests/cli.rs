@@ -192,3 +192,40 @@ fn exit_codes_separate_syntax_and_target_errors() {
     );
     assert_eq!(code, 254);
 }
+
+/// Runs the CLI with a Unix socket as stdin. Reopening `/dev/stdin` fails for a socket, as it
+/// does for a pipe owned by sshd, so this passes only when stdin is read from the descriptor.
+fn run_with_socket_stdin(
+    directory: &std::path::Path,
+    args: &[&str],
+    input: &str,
+) -> std::process::Output {
+    use std::io::Write;
+    let (mut writer, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+    writer.write_all(input.as_bytes()).unwrap();
+    writer.shutdown(std::net::Shutdown::Write).unwrap();
+    std::process::Command::new(env!("CARGO_BIN_EXE_document-packet"))
+        .current_dir(directory)
+        .args(args)
+        .stdin(std::process::Stdio::from(std::os::fd::OwnedFd::from(
+            reader,
+        )))
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn file_dev_stdin_reads_a_socket_stdin() {
+    let directory = tempfile::tempdir().unwrap();
+    create_pdf(&directory.path().join("from-stdin.pdf"));
+    let output = run_with_socket_stdin(
+        directory.path(),
+        &["pdf", "describe-pdf", "--pdf-file", "file:///dev/stdin"],
+        "from-stdin.pdf\n",
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
