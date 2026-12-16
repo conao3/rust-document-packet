@@ -49,7 +49,7 @@ nix profile install github:conao3/rust-document-packet
 入力は AWS CLI と同じ文法で受ける: `document-packet [global options] <command> <subcommand> [--parameter value ...]`。
 
 ```sh
-document-packet pdf describe-pdf --pdf-file input.pdf
+document-packet pdf describe-pdf --pdf-file input.pdf --page-geometry
 document-packet pdf render-pages --pdf-file input.pdf --output-dir .claude-dev/task/pages --dpi 144
 document-packet manifest apply-manifest --manifest-file .claude-dev/task/document-packet.json
 document-packet manifest verify-manifest --manifest-file .claude-dev/task/document-packet.json
@@ -57,12 +57,23 @@ document-packet manifest verify-manifest --manifest-file .claude-dev/task/docume
 
 | command | subcommand | parameters | 出力 |
 |---|---|---|---|
-| `pdf` | `describe-pdf` | `--pdf-file` | `PdfFile`, `Sha256`, `Bytes`, `PageCount`, `Pages[].{Page, WidthPoints, HeightPoints, Rotation}` |
+| `pdf` | `describe-pdf` | `--pdf-file`, `--page-geometry` (optional) | `PdfFile`, `Sha256`, `Bytes`, `PageCount`, `Pages[].{Page, WidthPoints, HeightPoints, Rotation}` |
 | `pdf` | `render-pages` | `--pdf-file`, `--output-dir`, `--prefix` (既定 `page`), `--dpi` (既定 144、72〜600) | `OutputDir`, `PageCount`, `Pages[].{Page, ImageFile}` |
 | `manifest` | `apply-manifest` | `--manifest-file` | `SourceFile`, `SourceSha256`, `OutputFile`, `OutputSha256`, `OutputBytes`, `PageCount`, `OperationCount` |
 | `manifest` | `verify-manifest` | `--manifest-file` | `apply-manifest` と同じ |
 
-`apply-manifest` は既存 PDF の page tree と内容を保ち、指定ページへ透明 PNG/JPEG と Helvetica の ASCII text を追加する。source/output が同じ manifest は拒否する。完了時に source hash が変わっていないこと、page count・MediaBox・rotation、各 operation marker/resource、サイズ条件を `verify-manifest` と同じ手順で検査する。`render-pages` は Poppler (`pdftoppm`) で全ページを `<prefix>-NNN.png` に PNG 化する。
+### Page geometry
+
+Add `--page-geometry` to `describe-pdf` to include `Pages[].Geometry`.
+`MediaBox`, `CropBox`, and `VisibleBox` are `[left, bottom, right, top]` in
+unrotated user space. `VisibleBox` is the intersection of the inherited
+MediaBox and CropBox; a missing CropBox defaults to the MediaBox.
+`DisplayWidthPoints` and `DisplayHeightPoints` account for cropping,
+rotation, and `UserUnit` (default `1`). The existing `WidthPoints` and
+`HeightPoints` still report the unscaled MediaBox extents.
+
+`render-pages` uses Poppler (`pdftoppm`) to write `<prefix>-NNN.png`.
+It keeps previous renders until Poppler has produced a complete page set.
 
 ### 共通の文法
 
@@ -81,7 +92,13 @@ document-packet manifest verify-manifest --manifest-file .claude-dev/task/docume
 
 ## Manifest
 
-manifest はファイル形式で、キーは snake_case。パスは manifest 所在ディレクトリ基準。PDF 座標は左下原点・point 単位。
+Manifest keys are snake_case and paths are relative to the manifest file.
+Overlay coordinates use unrotated PDF user space (positive right and up).
+Image coordinates mark the lower-left corner; text coordinates start at the
+baseline. Coordinates are not offset by the CropBox or adjusted for rotation.
+Use `describe-pdf --page-geometry` to locate the visible area. Text uses
+single-line printable ASCII in Helvetica. Unicode and control characters are
+rejected. Coordinates and sizes are rounded to four decimal places.
 
 ```json
 {
@@ -113,6 +130,20 @@ manifest はファイル形式で、キーは snake_case。パスは manifest �
   ]
 }
 ```
+
+### Verify a packet
+
+Apply verifies a staged PDF before replacing the requested output. A failed
+hash, geometry, operation, or size check leaves existing output in place.
+Output must not alias the source PDF, manifest, or an overlay image.
+
+Apply and verify check page count and geometry, and confirm the overlay
+commands and resource types in manifest order. These checks do not prove the
+original content or image pixels are unchanged. After reviewing a packet,
+copy its `OutputSha256` into the optional `expected_output_sha256` field to
+pin the exact approved bytes. Hash fields accept uppercase or lowercase hex.
+Pins may need updating after a change to inputs or the writer. External PDF
+editors can also rewrite overlay streams and cause verification to fail.
 
 署名画像を使うこと自体の承認はこのツールの外で行う。manifest と完成 PDF をユーザーが確認してから外部送信する。
 

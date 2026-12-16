@@ -229,3 +229,327 @@ fn file_dev_stdin_reads_a_socket_stdin() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+fn edit_pdf(path: &Path, edit: impl FnOnce(&mut Document, lopdf::ObjectId)) {
+    let mut document = Document::load(path).unwrap();
+    let page = document.get_pages()[&1];
+    edit(&mut document, page);
+    document.save(path).unwrap();
+}
+
+fn change_manifest(directory: &Path, change: impl FnOnce(&mut Value)) {
+    let path = directory.join("manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    change(&mut manifest);
+    fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+}
+
+const APPLY: &[&str] = &[
+    "manifest",
+    "apply-manifest",
+    "--manifest-file",
+    "manifest.json",
+];
+const VERIFY: &[&str] = &[
+    "manifest",
+    "verify-manifest",
+    "--manifest-file",
+    "manifest.json",
+];
+const DESCRIBE: &[&str] = &["pdf", "describe-pdf", "--pdf-file", "source.pdf"];
+
+fn assert_target(directory: &Path, args: &[&str], needle: &str) {
+    let (code, stdout, stderr) = run(directory, args);
+    assert_eq!(code, 254, "{args:?}: {stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains(needle), "missing {needle:?} in {stderr:?}");
+}
+
+#[test]
+fn page_geometry_reports_inherited_boxes_and_visible_rotated_dimensions() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("source.pdf");
+    create_pdf(&source);
+    edit_pdf(&source, |document, page| {
+        let dict = document.get_dictionary_mut(page).unwrap();
+        dict.remove(b"MediaBox");
+        dict.set("UserUnit", 2);
+        let parent = dict.get(b"Parent").unwrap().as_reference().unwrap();
+        let crop_id = document.add_object(vec![290.into(), 350.into(), 10.into(), (-40).into()]);
+        let dict = document.get_dictionary_mut(parent).unwrap();
+        dict.set(
+            "MediaBox",
+            vec![(-20).into(), (-10).into(), 280.into(), 390.into()],
+        );
+        dict.set("CropBox", crop_id);
+        dict.set("Rotate", -90);
+    });
+    let basic = run_json(directory.path(), DESCRIBE);
+    assert_eq!(
+        basic["Pages"][0],
+        json!({"Page":1,"WidthPoints":300.0,"HeightPoints":400.0,"Rotation":-90})
+    );
+    let rich = run_json(directory.path(), &[DESCRIBE, &["--page-geometry"]].concat());
+    assert_eq!(
+        rich["Pages"][0]["Geometry"],
+        json!({
+            "MediaBox":[-20.0,-10.0,280.0,390.0],
+            "CropBox":[10.0,-40.0,290.0,350.0],
+            "VisibleBox":[10.0,-10.0,280.0,350.0],
+            "UserUnit":2.0,
+            "DisplayWidthPoints":720.0,
+            "DisplayHeightPoints":540.0
+        })
+    );
+
+    edit_pdf(&source, |document, page| {
+        document.get_dictionary_mut(page).unwrap().set("Rotate", 45);
+    });
+    assert_target(directory.path(), DESCRIBE, "page 1: Rotate must");
+}
+
+#[test]
+fn apply_keeps_original_content_and_inherited_resource_names() {
+    let directory = tempfile::tempdir().unwrap();
+    let sha = packet(directory.path());
+    let source = directory.path().join("source.pdf");
+    edit_pdf(&source, |document, page| {
+        let original_font = document.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Courier",
+        });
+        let existing_image = document.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Image", "Width" => 1, "Height" => 1,
+                "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8,
+            },
+            vec![255, 0, 0],
+        ));
+        let resources = document.add_object(dictionary! {
+            "Font" => dictionary! { "DPFont" => original_font },
+            "XObject" => dictionary! { "DPImg1" => existing_image },
+        });
+        let first = document.add_object(Stream::new(
+            Dictionary::new(),
+            b"BT /DPFont 12 Tf 20 20 Td (Original text) Tj ET\n".to_vec(),
+        ));
+        let second =
+            document.add_object(Stream::new(Dictionary::new(), b"% final comment".to_vec()));
+        let indirect_array =
+            document.add_object(vec![Object::Reference(first), Object::Reference(second)]);
+        let dict = document.get_dictionary_mut(page).unwrap();
+        let parent = dict.get(b"Parent").unwrap().as_reference().unwrap();
+        dict.remove(b"Resources");
+        dict.set("Contents", indirect_array);
+        document
+            .get_dictionary_mut(parent)
+            .unwrap()
+            .set("Resources", resources);
+    });
+    let updated = run_json(directory.path(), DESCRIBE);
+    assert_ne!(updated["Sha256"], sha);
+    change_manifest(directory.path(), |manifest| {
+        manifest["expected_source_sha256"] =
+            json!(updated["Sha256"].as_str().unwrap().to_uppercase());
+        manifest["operations"][1]["text"] = json!(r"Overlay (test\value)");
+    });
+    run_json(directory.path(), APPLY);
+    run_json(directory.path(), VERIFY);
+    let document = Document::load(directory.path().join("out/signed.pdf")).unwrap();
+    let page = document.get_pages()[&1];
+    let operations = document.get_page_content(page);
+    let operations = String::from_utf8(operations).unwrap();
+    assert!(operations.contains("Original text"));
+    assert!(operations.contains("/DPImg1_2 Do"));
+    assert!(operations.contains("/DPFont_2 "));
+    assert!(operations.contains(r"(Overlay \(test\\value\)) Tj"));
+    let resources = document
+        .get_dictionary(page)
+        .unwrap()
+        .get(b"Resources")
+        .unwrap()
+        .as_dict()
+        .unwrap();
+    let fonts = resources.get(b"Font").unwrap().as_dict().unwrap();
+    let font_type = |key| {
+        document
+            .get_dictionary(fonts.get(key).unwrap().as_reference().unwrap())
+            .unwrap()
+            .get(b"BaseFont")
+            .unwrap()
+            .as_name()
+            .unwrap()
+    };
+    assert_eq!(font_type(b"DPFont"), b"Courier");
+    assert_eq!(font_type(b"DPFont_2"), b"Helvetica");
+
+    if Command::new("pdftotext").arg("-v").output().is_ok() {
+        let extracted = Command::new("pdftotext")
+            .args(["out/signed.pdf", "-"])
+            .current_dir(directory.path())
+            .output()
+            .unwrap();
+        assert!(
+            extracted.status.success(),
+            "{}",
+            String::from_utf8_lossy(&extracted.stderr)
+        );
+        let text = String::from_utf8(extracted.stdout).unwrap();
+        assert!(text.contains("Original text"), "{text}");
+        assert!(text.contains(r"Overlay (test\value)"), "{text}");
+    }
+}
+
+#[test]
+fn apply_is_byte_stable_and_verifies_before_replacing_output() {
+    let directory = tempfile::tempdir().unwrap();
+    packet(directory.path());
+    let report = run_json(directory.path(), APPLY);
+    let path = directory.path().join("out/signed.pdf");
+    let first = fs::read(&path).unwrap();
+    assert_eq!(run_json(directory.path(), APPLY), report);
+    assert_eq!(fs::read(&path).unwrap(), first);
+
+    change_manifest(directory.path(), |manifest| {
+        manifest["expected_output_sha256"] =
+            json!(report["OutputSha256"].as_str().unwrap().to_uppercase());
+    });
+    assert_eq!(run_json(directory.path(), VERIFY), report);
+    assert_eq!(run_json(directory.path(), APPLY), report);
+
+    change_manifest(directory.path(), |manifest| {
+        manifest["expected_output_sha256"] = json!("0".repeat(64));
+    });
+    assert_target(directory.path(), VERIFY, "output sha256 mismatch");
+    assert_target(directory.path(), APPLY, "output sha256 mismatch");
+    assert_eq!(fs::read(&path).unwrap(), first);
+    change_manifest(directory.path(), |manifest| {
+        manifest
+            .as_object_mut()
+            .unwrap()
+            .remove("expected_output_sha256");
+        manifest["min_output_bytes"] = json!(100_000);
+    });
+    assert_target(directory.path(), APPLY, "output is too small");
+    assert_eq!(fs::read(path).unwrap(), first);
+}
+
+#[test]
+fn verify_rejects_changed_operations_and_shifted_page_origin() {
+    let directory = tempfile::tempdir().unwrap();
+    packet(directory.path());
+    run_json(directory.path(), APPLY);
+    change_manifest(directory.path(), |manifest| {
+        manifest["operations"][1]["text"] = json!("Different")
+    });
+    assert_target(
+        directory.path(),
+        VERIFY,
+        "operation 2 content does not match",
+    );
+    change_manifest(directory.path(), |manifest| {
+        manifest["operations"][1]["text"] = json!("Date: 2026/08/28")
+    });
+    let output = directory.path().join("out/signed.pdf");
+    edit_pdf(&output, |document, page| {
+        document.get_dictionary_mut(page).unwrap().set(
+            "MediaBox",
+            vec![10.into(), 0.into(), 622.into(), 792.into()],
+        );
+    });
+    assert_target(directory.path(), VERIFY, "page 1 geometry changed");
+}
+
+#[test]
+fn rejects_aliases_invalid_hashes_and_non_printing_text() {
+    let directory = tempfile::tempdir().unwrap();
+    packet(directory.path());
+    let dir = directory.path();
+    let original = fs::read(dir.join("source.pdf")).unwrap();
+    fs::create_dir(dir.join("out")).unwrap();
+    fs::hard_link(dir.join("source.pdf"), dir.join("out/signed.pdf")).unwrap();
+    assert_target(dir, APPLY, "output must not refer to input file source.pdf");
+    assert_eq!(fs::read(dir.join("source.pdf")).unwrap(), original);
+
+    change_manifest(dir, |manifest| {
+        manifest["expected_output_sha256"] = json!("bad")
+    });
+    assert_target(dir, VERIFY, "expected_output_sha256 must be a 64-digit");
+    change_manifest(dir, |manifest| {
+        manifest
+            .as_object_mut()
+            .unwrap()
+            .remove("expected_output_sha256");
+        manifest["operations"][1]["text"] = json!("Two\nlines");
+    });
+    assert_target(
+        dir,
+        APPLY,
+        "operation 2 text must be nonempty printable ASCII",
+    );
+}
+
+#[test]
+fn renders_pages_replaces_stale_files_and_protects_input() {
+    if Command::new("pdftoppm").arg("-v").output().is_err() {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    create_pdf(&dir.join("-source.pdf"));
+    fs::create_dir(dir.join("png")).unwrap();
+    fs::write(dir.join("png/page-999.png"), b"stale").unwrap();
+    fs::write(dir.join("png/unrelated.png"), b"keep").unwrap();
+    let report = run_json(
+        dir,
+        &[
+            "pdf",
+            "render-pages",
+            "--pdf-file=-source.pdf",
+            "--output-dir",
+            "png",
+            "--dpi",
+            "72",
+        ],
+    );
+    assert_eq!(
+        report["Pages"],
+        json!([{"Page":1,"ImageFile":"png/page-001.png"}])
+    );
+    assert_eq!(
+        image::image_dimensions(dir.join("png/page-001.png")).unwrap(),
+        (612, 792)
+    );
+    assert!(!dir.join("png/page-999.png").exists());
+    assert_eq!(fs::read(dir.join("png/unrelated.png")).unwrap(), b"keep");
+
+    let input_path = dir.join("png/page-001.png");
+    create_pdf(&input_path);
+    let original = fs::read(&input_path).unwrap();
+    assert_target(
+        dir,
+        &[
+            "pdf",
+            "render-pages",
+            "--pdf-file",
+            "png/page-001.png",
+            "--output-dir",
+            "png",
+            "--dpi",
+            "72",
+        ],
+        "rendered pages would overwrite the input PDF",
+    );
+    assert_eq!(fs::read(input_path).unwrap(), original);
+}
+
+#[test]
+fn output_environment_failures_use_exit_code_255() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    packet(dir);
+    fs::write(dir.join("out"), b"block the output directory").unwrap();
+    let (code, stdout, stderr) = run(dir, APPLY);
+    assert_eq!(code, 255, "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("out/signed.pdf"), "{stderr}");
+}

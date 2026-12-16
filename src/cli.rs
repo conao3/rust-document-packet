@@ -5,7 +5,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::{
-    Error, Result, apply_manifest, inspect_pdf, load_manifest, render_pdf, verify_manifest,
+    Error, Result, apply_manifest, load_manifest, pdf::inspect_pdf, render_pdf, verify_manifest,
 };
 
 #[derive(Parser)]
@@ -60,6 +60,8 @@ enum ManifestCommands {
 struct DescribePdfArgs {
     #[arg(long, value_name = "PATH", value_parser = parse_value::<PathBuf>, help = "PDF to inspect")]
     pdf_file: PathBuf,
+    #[arg(long, help = "Include page boxes and visible display dimensions")]
+    page_geometry: bool,
 }
 
 #[derive(Args)]
@@ -229,7 +231,9 @@ fn pascal_case(kebab: &str) -> String {
 
 fn execute(command: Commands) -> Result<Value> {
     match command {
-        Commands::Pdf(PdfCommands::DescribePdf(args)) => to_value(&inspect_pdf(&args.pdf_file)?),
+        Commands::Pdf(PdfCommands::DescribePdf(args)) => {
+            to_value(&inspect_pdf(&args.pdf_file, args.page_geometry)?)
+        }
         Commands::Pdf(PdfCommands::RenderPages(args)) => to_value(&render_pdf(
             &args.pdf_file,
             &args.output_dir,

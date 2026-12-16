@@ -1,7 +1,8 @@
 mod cli;
+mod pdf;
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fmt, fs,
     io::Write,
     path::{Path, PathBuf},
@@ -10,8 +11,8 @@ use std::{
 
 use image::GenericImageView;
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
+use pdf::{Pdf, digest, inherited_optional, resolve_object};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 #[derive(Debug)]
 enum Error {
@@ -62,6 +63,8 @@ struct Manifest {
     #[serde(default)]
     expected_source_sha256: Option<String>,
     #[serde(default)]
+    expected_output_sha256: Option<String>,
+    #[serde(default)]
     expected_page_count: Option<usize>,
     #[serde(default)]
     min_output_bytes: Option<u64>,
@@ -93,25 +96,6 @@ enum Operation {
 
 fn default_font_size() -> f64 {
     10.0
-}
-
-#[derive(Debug, Serialize, Clone)]
-#[serde(rename_all = "PascalCase")]
-struct PdfInspection {
-    pdf_file: PathBuf,
-    sha256: String,
-    bytes: u64,
-    page_count: usize,
-    pages: Vec<PageInspection>,
-}
-
-#[derive(Debug, Serialize, Clone)]
-#[serde(rename_all = "PascalCase")]
-struct PageInspection {
-    page: u32,
-    width_points: f64,
-    height_points: f64,
-    rotation: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -146,7 +130,7 @@ struct ResolvedManifest {
     manifest: Manifest,
     source: PathBuf,
     output: PathBuf,
-    operation_images: BTreeMap<usize, PathBuf>,
+    manifest_file: PathBuf,
 }
 
 fn main() {
@@ -177,46 +161,64 @@ fn load_manifest(path: &Path) -> Result<ResolvedManifest> {
             .to_string()
             .into());
     }
-    let mut operation_images = BTreeMap::new();
+    for (field, value) in [
+        ("expected_source_sha256", &manifest.expected_source_sha256),
+        ("expected_output_sha256", &manifest.expected_output_sha256),
+    ] {
+        if let Some(value) = value {
+            if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(format!("{field} must be a 64-digit hexadecimal SHA-256").into());
+            }
+        }
+    }
+    if matches!((manifest.min_output_bytes, manifest.max_output_bytes), (Some(min), Some(max)) if min > max)
+    {
+        return Err("min_output_bytes must not exceed max_output_bytes"
+            .to_string()
+            .into());
+    }
+    if manifest.expected_page_count == Some(0) {
+        return Err("expected_page_count must be positive".to_string().into());
+    }
     for (index, operation) in manifest.operations.iter().enumerate() {
-        match operation {
+        let operation_number = index + 1;
+        let (page, x, y, dimensions) = match operation {
             Operation::Image {
-                path,
                 page,
+                x,
+                y,
                 width,
                 height,
                 ..
-            } => {
-                if *page == 0 || *width <= 0.0 || *height <= 0.0 {
-                    return Err(
-                        format!("operation {} has invalid page or dimensions", index + 1).into(),
-                    );
-                }
-                operation_images.insert(index, resolve_path(base, path));
-            }
+            } => (*page, *x, *y, vec![*width, *height]),
             Operation::Text {
-                page, text, size, ..
+                page,
+                x,
+                y,
+                text,
+                size,
             } => {
-                if *page == 0 || *size <= 0.0 || text.is_empty() {
-                    return Err(
-                        format!("operation {} has invalid page, text, or size", index + 1).into(),
-                    );
+                if text.is_empty() || !text.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
+                    return Err(format!("operation {operation_number} text must be nonempty printable ASCII when using the built-in Helvetica font").into());
                 }
-                if !text.is_ascii() {
-                    return Err(format!(
-                        "operation {} text must be ASCII when using the built-in Helvetica font",
-                        index + 1
-                    )
-                    .into());
-                }
+                (*page, *x, *y, vec![*size])
             }
+        };
+        if page == 0
+            || !x.is_finite()
+            || !y.is_finite()
+            || dimensions.iter().any(|value| {
+                !value.is_finite() || *value <= 0.0 || format!("{value:.4}") == "0.0000"
+            })
+        {
+            return Err(format!("operation {operation_number} has invalid page, coordinates, size, or dimensions (rounded to four decimal places)").into());
         }
     }
     Ok(ResolvedManifest {
         manifest,
         source,
         output,
-        operation_images,
+        manifest_file: path.to_path_buf(),
     })
 }
 
@@ -230,95 +232,13 @@ fn resolve_path(base: &Path, path: &Path) -> PathBuf {
 
 fn sha256(path: &Path) -> Result<String> {
     let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    Ok(hex::encode(Sha256::digest(bytes)))
-}
-
-fn inspect_pdf(path: &Path) -> Result<PdfInspection> {
-    let document = Document::load(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let pages = document.get_pages();
-    let mut inspected = Vec::with_capacity(pages.len());
-    for (page, id) in pages {
-        let media_box = inherited_array(&document, id, b"MediaBox")?;
-        if media_box.len() != 4 {
-            return Err(format!("page {page} MediaBox must contain four numbers").into());
-        }
-        let x0 = number(&document, &media_box[0])?;
-        let y0 = number(&document, &media_box[1])?;
-        let x1 = number(&document, &media_box[2])?;
-        let y1 = number(&document, &media_box[3])?;
-        let rotation = inherited_optional(&document, id, b"Rotate")
-            .and_then(|object| object.as_i64().ok())
-            .unwrap_or(0);
-        inspected.push(PageInspection {
-            page,
-            width_points: (x1 - x0).abs(),
-            height_points: (y1 - y0).abs(),
-            rotation,
-        });
-    }
-    let metadata = fs::metadata(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    Ok(PdfInspection {
-        pdf_file: path.to_path_buf(),
-        sha256: sha256(path)?,
-        bytes: metadata.len(),
-        page_count: inspected.len(),
-        pages: inspected,
-    })
-}
-
-fn inherited_optional(document: &Document, mut id: ObjectId, key: &[u8]) -> Option<Object> {
-    loop {
-        let dictionary = document.get_object(id).ok()?.as_dict().ok()?;
-        if let Ok(value) = dictionary.get(key) {
-            return resolve_object(document, value).ok();
-        }
-        id = dictionary.get(b"Parent").ok()?.as_reference().ok()?;
-    }
-}
-
-fn inherited_array(document: &Document, id: ObjectId, key: &[u8]) -> Result<Vec<Object>> {
-    inherited_optional(document, id, key)
-        .ok_or_else(|| {
-            format!(
-                "page object {id:?} has no inherited {}",
-                String::from_utf8_lossy(key)
-            )
-        })?
-        .as_array()
-        .cloned()
-        .map_err(|_| format!("{} is not an array", String::from_utf8_lossy(key)).into())
-}
-
-fn resolve_object(document: &Document, object: &Object) -> Result<Object> {
-    match object {
-        Object::Reference(id) => document
-            .get_object(*id)
-            .cloned()
-            .map_err(|error| error.to_string().into()),
-        other => Ok(other.clone()),
-    }
-}
-
-fn number(document: &Document, object: &Object) -> Result<f64> {
-    match resolve_object(document, object)? {
-        Object::Integer(value) => Ok(value as f64),
-        Object::Real(value) => Ok(value),
-        other => Err(format!("expected PDF number, got {other:?}").into()),
-    }
-}
-
-fn page_id(document: &Document, page_number: u32) -> Result<ObjectId> {
-    document
-        .get_pages()
-        .get(&page_number)
-        .copied()
-        .ok_or_else(|| format!("page {page_number} does not exist").into())
+    Ok(digest(&bytes))
 }
 
 fn cloned_page_resources(document: &Document, page: ObjectId) -> Result<Dictionary> {
-    match inherited_optional(document, page, b"Resources") {
-        Some(Object::Dictionary(dictionary)) => Ok(dictionary),
-        Some(other) => Err(format!("page Resources is not a dictionary: {other:?}").into()),
+    match inherited_optional(document, page, b"Resources")? {
+        Some(Object::Dictionary(dictionary)) => Ok(dictionary.clone()),
+        Some(_) => Err("page Resources is not a dictionary".to_string().into()),
         None => Ok(Dictionary::new()),
     }
 }
@@ -330,7 +250,7 @@ fn nested_dictionary(
 ) -> Result<Dictionary> {
     match dictionary.get(key) {
         Ok(object) => match resolve_object(document, object)? {
-            Object::Dictionary(dictionary) => Ok(dictionary),
+            Object::Dictionary(dictionary) => Ok(dictionary.clone()),
             other => Err(format!(
                 "{} resource is not a dictionary: {other:?}",
                 String::from_utf8_lossy(key)
@@ -341,58 +261,75 @@ fn nested_dictionary(
     }
 }
 
-fn append_page_content(document: &mut Document, page: ObjectId, data: Vec<u8>) -> Result<()> {
-    let stream_id = document.add_object(Stream::new(Dictionary::new(), data));
-    let page_dictionary = document
-        .get_object_mut(page)
-        .map_err(|error| error.to_string())?
-        .as_dict_mut()
+fn page_contents(document: &Document, page: ObjectId) -> Result<Vec<Object>> {
+    let dictionary = document
+        .get_dictionary(page)
         .map_err(|error| error.to_string())?;
-    let existing = page_dictionary.get(b"Contents").ok().cloned();
-    let contents = match existing {
-        None => Object::Reference(stream_id),
-        Some(Object::Array(mut items)) => {
-            items.push(Object::Reference(stream_id));
-            Object::Array(items)
-        }
-        Some(object) => Object::Array(vec![object, Object::Reference(stream_id)]),
+    let Ok(contents) = dictionary.get(b"Contents") else {
+        return Ok(Vec::new());
     };
-    page_dictionary.set("Contents", contents);
-    Ok(())
-}
-
-fn isolate_page_content(document: &mut Document, page: ObjectId) -> Result<()> {
-    let prefix = document.add_object(Stream::new(Dictionary::new(), b"q\n".to_vec()));
-    let suffix = document.add_object(Stream::new(Dictionary::new(), b"Q\n".to_vec()));
-    let page_dictionary = document
-        .get_object_mut(page)
-        .map_err(|error| error.to_string())?
-        .as_dict_mut()
-        .map_err(|error| error.to_string())?;
-    let existing = page_dictionary.get(b"Contents").ok().cloned();
-    let mut contents = vec![Object::Reference(prefix)];
-    match existing {
-        None => {}
-        Some(Object::Array(items)) => contents.extend(items),
-        Some(object) => contents.push(object),
+    let items = match resolve_object(document, contents)? {
+        Object::Null => return Ok(Vec::new()),
+        Object::Array(items) => items.as_slice(),
+        Object::Stream(_) => std::slice::from_ref(contents),
+        _ => {
+            return Err("page Contents must be a stream or array of streams"
+                .to_string()
+                .into());
+        }
+    };
+    let mut streams = Vec::with_capacity(items.len());
+    for item in items {
+        match resolve_object(document, item)? {
+            Object::Null => (),
+            Object::Stream(_) => streams.push(item.clone()),
+            _ => {
+                return Err("page Contents array contains a non-stream object"
+                    .to_string()
+                    .into());
+            }
+        }
     }
-    contents.push(Object::Reference(suffix));
-    page_dictionary.set("Contents", Object::Array(contents));
-    Ok(())
+    Ok(streams)
 }
 
-fn install_image(
+fn set_page_field(
     document: &mut Document,
     page: ObjectId,
-    resource_name: &str,
-    image_path: &Path,
+    key: &str,
+    value: impl Into<Object>,
 ) -> Result<()> {
+    let dictionary = document
+        .get_object_mut(page)
+        .map_err(|error| error.to_string())?
+        .as_dict_mut()
+        .map_err(|error| error.to_string())?;
+    dictionary.set(key, value);
+    Ok(())
+}
+
+fn content_stream(document: &mut Document, data: Vec<u8>) -> Object {
+    Object::Reference(document.add_object(Stream::new(Dictionary::new(), data)))
+}
+
+fn unused_name(dictionary: &Dictionary, stem: &str) -> String {
+    if !dictionary.has(stem.as_bytes()) {
+        return stem.to_string();
+    }
+    (2..)
+        .map(|suffix| format!("{stem}_{suffix}"))
+        .find(|name| !dictionary.has(name.as_bytes()))
+        .expect("resource names are finite")
+}
+
+fn install_image(document: &mut Document, image_path: &Path) -> Result<ObjectId> {
     let image =
         image::open(image_path).map_err(|error| format!("{}: {error}", image_path.display()))?;
     let (width, height) = image.dimensions();
     let rgba = image.to_rgba8();
-    let mut rgb = Vec::with_capacity((width * height * 3) as usize);
-    let mut alpha = Vec::with_capacity((width * height) as usize);
+    let pixels = rgba.len() / 4;
+    let mut rgb = Vec::with_capacity(pixels * 3);
+    let mut alpha = Vec::with_capacity(pixels);
     let mut has_alpha = false;
     for pixel in rgba.pixels() {
         rgb.extend_from_slice(&pixel.0[..3]);
@@ -431,38 +368,15 @@ fn install_image(
     }
     let mut stream = Stream::new(image_dictionary, rgb);
     stream.compress().map_err(|error| error.to_string())?;
-    let image_id = document.add_object(stream);
-
-    let mut resources = cloned_page_resources(document, page)?;
-    let mut xobjects = nested_dictionary(document, &resources, b"XObject")?;
-    xobjects.set(resource_name.as_bytes(), Object::Reference(image_id));
-    resources.set("XObject", Object::Dictionary(xobjects));
-    document
-        .get_object_mut(page)
-        .map_err(|error| error.to_string())?
-        .as_dict_mut()
-        .map_err(|error| error.to_string())?
-        .set("Resources", Object::Dictionary(resources));
-    Ok(())
+    Ok(document.add_object(stream))
 }
 
-fn install_helvetica(document: &mut Document, page: ObjectId) -> Result<()> {
-    let font_id = document.add_object(dictionary! {
+fn install_helvetica(document: &mut Document) -> ObjectId {
+    document.add_object(dictionary! {
         "Type" => "Font",
         "Subtype" => "Type1",
         "BaseFont" => "Helvetica",
-    });
-    let mut resources = cloned_page_resources(document, page)?;
-    let mut fonts = nested_dictionary(document, &resources, b"Font")?;
-    fonts.set("DPFont", Object::Reference(font_id));
-    resources.set("Font", Object::Dictionary(fonts));
-    document
-        .get_object_mut(page)
-        .map_err(|error| error.to_string())?
-        .as_dict_mut()
-        .map_err(|error| error.to_string())?
-        .set("Resources", Object::Dictionary(resources));
-    Ok(())
+    })
 }
 
 fn escape_pdf_text(text: &str) -> String {
@@ -471,237 +385,469 @@ fn escape_pdf_text(text: &str) -> String {
         .replace(')', "\\)")
 }
 
-fn apply_manifest(resolved: &ResolvedManifest) -> Result<PacketReport> {
-    let source_before = sha256(&resolved.source)?;
-    if let Some(expected) = &resolved.manifest.expected_source_sha256 {
-        if &source_before != expected {
-            return Err(format!(
-                "source sha256 mismatch: expected {expected}, got {source_before}"
-            )
-            .into());
-        }
-    }
-    let inspection = inspect_pdf(&resolved.source)?;
-    if let Some(expected) = resolved.manifest.expected_page_count {
-        if inspection.page_count != expected {
-            return Err(format!(
-                "source page count mismatch: expected {expected}, got {}",
-                inspection.page_count
-            )
-            .into());
-        }
-    }
-    if let Some(parent) = resolved.output.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| other(format!("{}: {error}", parent.display())))?;
-    }
+struct Overlay<'a> {
+    number: usize,
+    operation: &'a Operation,
+    resource: String,
+}
 
-    let mut document = Document::load(&resolved.source)
-        .map_err(|error| format!("{}: {error}", resolved.source.display()))?;
-    let mut isolated_pages = BTreeSet::new();
-    for (index, operation) in resolved.manifest.operations.iter().enumerate() {
-        let marker = format!("% document-packet:op-{}\n", index + 1);
-        match operation {
+impl Overlay<'_> {
+    fn content(&self) -> Vec<u8> {
+        let marker = format!("% document-packet:op-{}\n", self.number);
+        let resource = &self.resource;
+        let body = match self.operation {
             Operation::Image {
-                page,
                 x,
                 y,
                 width,
                 height,
                 ..
-            } => {
-                let page_id = page_id(&document, *page)?;
-                if isolated_pages.insert(page_id) {
-                    isolate_page_content(&mut document, page_id)?;
-                }
-                let resource = format!("DPImg{}", index + 1);
-                let image_path = resolved.operation_images.get(&index).unwrap();
-                install_image(&mut document, page_id, &resource, image_path)?;
-                append_page_content(
-                    &mut document,
-                    page_id,
-                    format!(
-                        "{marker}q\n{width:.4} 0 0 {height:.4} {x:.4} {y:.4} cm\n/{resource} Do\nQ\n"
-                    )
-                    .into_bytes(),
-                )?;
-            }
+            } => format!("q\n{width:.4} 0 0 {height:.4} {x:.4} {y:.4} cm\n/{resource} Do\nQ\n"),
             Operation::Text {
-                page,
-                text,
-                x,
-                y,
-                size,
-            } => {
-                let page_id = page_id(&document, *page)?;
-                if isolated_pages.insert(page_id) {
-                    isolate_page_content(&mut document, page_id)?;
-                }
-                install_helvetica(&mut document, page_id)?;
-                append_page_content(
-                    &mut document,
-                    page_id,
-                    format!(
-                        "{marker}BT\n/DPFont {size:.4} Tf\n{x:.4} {y:.4} Td\n({}) Tj\nET\n",
-                        escape_pdf_text(text)
-                    )
-                    .into_bytes(),
-                )?;
-            }
-        }
+                text, x, y, size, ..
+            } => format!(
+                "BT\n/{resource} {size:.4} Tf\n{x:.4} {y:.4} Td\n({}) Tj\nET\n",
+                escape_pdf_text(text)
+            ),
+        };
+        (marker + &body).into_bytes()
     }
-    let parent = resolved
-        .output
-        .parent()
-        .ok_or_else(|| "output has no parent directory".to_string())?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(other)?;
-    document.save_to(temporary.as_file_mut()).map_err(other)?;
-    temporary.as_file_mut().flush().map_err(other)?;
-    temporary.as_file().sync_all().map_err(other)?;
-    temporary
-        .persist(&resolved.output)
-        .map_err(|error| other(error.error))?;
-    if sha256(&resolved.source)? != source_before {
-        return Err("source PDF changed while applying manifest"
-            .to_string()
-            .into());
+
+    fn image_path(&self, resolved: &ResolvedManifest) -> Option<PathBuf> {
+        let Operation::Image { path, .. } = self.operation else {
+            return None;
+        };
+        Some(resolve_path(
+            resolved.manifest_file.parent().unwrap_or(Path::new(".")),
+            path,
+        ))
     }
-    verify_manifest(resolved)
 }
 
-fn verify_manifest(resolved: &ResolvedManifest) -> Result<PacketReport> {
-    let source = inspect_pdf(&resolved.source)?;
-    let output = inspect_pdf(&resolved.output)?;
+fn overlay_plan<'a>(
+    manifest: &'a Manifest,
+    source: &Pdf,
+) -> Result<BTreeMap<u32, Vec<Overlay<'a>>>> {
+    let mut pages = BTreeMap::<_, Vec<_>>::new();
+    for (index, operation) in manifest.operations.iter().enumerate() {
+        let number = index + 1;
+        let page = match operation {
+            Operation::Image { page, .. } | Operation::Text { page, .. } => *page,
+        };
+        if !source.page_ids.contains_key(&page) {
+            return Err(format!("operation {number}: page {page} does not exist").into());
+        }
+        pages.entry(page).or_default().push((number, operation));
+    }
+
+    pages
+        .into_iter()
+        .map(|(page, operations)| {
+            let resources = cloned_page_resources(&source.document, source.page_ids[&page])?;
+            let font = operations
+                .iter()
+                .any(|(_, operation)| matches!(operation, Operation::Text { .. }))
+                .then(|| {
+                    nested_dictionary(&source.document, &resources, b"Font")
+                        .map(|fonts| unused_name(&fonts, "DPFont"))
+                })
+                .transpose()?;
+            let images = operations
+                .iter()
+                .any(|(_, operation)| matches!(operation, Operation::Image { .. }))
+                .then(|| nested_dictionary(&source.document, &resources, b"XObject"))
+                .transpose()?;
+            let overlays = operations
+                .into_iter()
+                .map(|(number, operation)| {
+                    let resource = match operation {
+                        Operation::Image { .. } => unused_name(
+                            images.as_ref().expect("image resources"),
+                            &format!("DPImg{number}"),
+                        ),
+                        Operation::Text { .. } => font.clone().expect("font resources"),
+                    };
+                    Overlay {
+                        number,
+                        operation,
+                        resource,
+                    }
+                })
+                .collect();
+            Ok((page, overlays))
+        })
+        .collect()
+}
+
+fn check_source(resolved: &ResolvedManifest, source: &Pdf) -> Result<()> {
     if let Some(expected) = &resolved.manifest.expected_source_sha256 {
-        if &source.sha256 != expected {
+        if !source.inspection.sha256.eq_ignore_ascii_case(expected) {
             return Err(format!(
                 "source sha256 mismatch: expected {expected}, got {}",
-                source.sha256
+                source.inspection.sha256
             )
             .into());
         }
     }
     if let Some(expected) = resolved.manifest.expected_page_count {
-        if output.page_count != expected {
+        if source.inspection.page_count != expected {
             return Err(format!(
-                "output page count mismatch: expected {expected}, got {}",
-                output.page_count
+                "source page count mismatch: expected {expected}, got {}",
+                source.inspection.page_count
             )
             .into());
         }
     }
-    if source.page_count != output.page_count {
+    Ok(())
+}
+
+fn protect_inputs(
+    resolved: &ResolvedManifest,
+    plan: &BTreeMap<u32, Vec<Overlay<'_>>>,
+) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let output = match fs::metadata(&resolved.output) {
+        Ok(metadata) if metadata.is_file() => metadata,
+        Ok(_) => {
+            return Err(other(format!(
+                "{}: output must be a regular file",
+                resolved.output.display()
+            )));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(other(format!("{}: {error}", resolved.output.display()))),
+    };
+    for input in [resolved.source.clone(), resolved.manifest_file.clone()]
+        .into_iter()
+        .chain(
+            plan.values()
+                .flatten()
+                .filter_map(|overlay| overlay.image_path(resolved)),
+        )
+    {
+        let metadata =
+            fs::metadata(&input).map_err(|error| format!("{}: {error}", input.display()))?;
+        if (output.dev(), output.ino()) == (metadata.dev(), metadata.ino()) {
+            return Err(format!("output must not refer to input file {}", input.display()).into());
+        }
+    }
+    Ok(())
+}
+
+fn overlay_page(
+    document: &mut Document,
+    page: ObjectId,
+    overlays: &[Overlay<'_>],
+    resolved: &ResolvedManifest,
+) -> Result<()> {
+    let original = page_contents(document, page)?;
+    let mut contents = Vec::with_capacity(original.len() + overlays.len() + 2);
+    if !original.is_empty() {
+        contents.push(content_stream(document, b"q\n".to_vec()));
+        contents.extend(original);
+        contents.push(content_stream(document, b"\nQ\n".to_vec()));
+    }
+    let mut resources = cloned_page_resources(document, page)?;
+    let mut fonts = None;
+    let mut images = None;
+    for overlay in overlays {
+        if let Some(image_path) = overlay.image_path(resolved) {
+            if images.is_none() {
+                images = Some(nested_dictionary(document, &resources, b"XObject")?);
+            }
+            let id = install_image(document, &image_path)
+                .map_err(|error| Error::Target(format!("operation {}: {error}", overlay.number)))?;
+            images
+                .as_mut()
+                .expect("image resources")
+                .set(overlay.resource.as_bytes(), id);
+        } else if fonts.is_none() {
+            let mut dictionary = nested_dictionary(document, &resources, b"Font")?;
+            dictionary.set(overlay.resource.as_bytes(), install_helvetica(document));
+            fonts = Some(dictionary);
+        }
+        contents.push(content_stream(document, overlay.content()));
+    }
+    if let Some(fonts) = fonts {
+        resources.set("Font", fonts);
+    }
+    if let Some(images) = images {
+        resources.set("XObject", images);
+    }
+    set_page_field(document, page, "Contents", contents)?;
+    set_page_field(document, page, "Resources", resources)
+}
+
+fn apply_manifest(resolved: &ResolvedManifest) -> Result<PacketReport> {
+    let source = Pdf::load(&resolved.source)?;
+    check_source(resolved, &source)?;
+    let plan = overlay_plan(&resolved.manifest, &source)?;
+    protect_inputs(resolved, &plan)?;
+    let Pdf {
+        mut document,
+        inspection,
+        page_ids,
+    } = source;
+    for (&page, overlays) in &plan {
+        overlay_page(&mut document, page_ids[&page], overlays, resolved)
+            .map_err(|error| Error::Target(format!("page {page}: {error}")))?;
+    }
+    let parent = resolved
+        .output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent).map_err(|error| other(format!("{}: {error}", parent.display())))?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|error| other(format!("{}: {error}", parent.display())))?;
+    document.save_to(temporary.as_file_mut()).map_err(other)?;
+    drop(document);
+    temporary.as_file_mut().flush().map_err(other)?;
+    temporary.as_file().sync_all().map_err(other)?;
+    let candidate = Pdf::load(temporary.path())?;
+    let report = verify_output(resolved, &inspection, &candidate, &plan)?;
+    if sha256(&resolved.source)? != report.source_sha256 {
+        return Err("source PDF changed while applying manifest"
+            .to_string()
+            .into());
+    }
+    protect_inputs(resolved, &plan)?;
+    temporary
+        .persist(&resolved.output)
+        .map_err(|error| other(format!("{}: {}", resolved.output.display(), error.error)))?;
+    Ok(report)
+}
+
+fn verify_manifest(resolved: &ResolvedManifest) -> Result<PacketReport> {
+    let source = Pdf::load(&resolved.source)?;
+    check_source(resolved, &source)?;
+    let plan = overlay_plan(&resolved.manifest, &source)?;
+    let output = Pdf::load(&resolved.output)?;
+    verify_output(resolved, &source.inspection, &output, &plan)
+}
+
+fn verify_output(
+    resolved: &ResolvedManifest,
+    source: &pdf::PdfInspection,
+    output: &Pdf,
+    plan: &BTreeMap<u32, Vec<Overlay<'_>>>,
+) -> Result<PacketReport> {
+    let inspection = &output.inspection;
+    if let Some(expected) = &resolved.manifest.expected_output_sha256 {
+        if !inspection.sha256.eq_ignore_ascii_case(expected) {
+            return Err(format!(
+                "output sha256 mismatch: expected {expected}, got {}",
+                inspection.sha256
+            )
+            .into());
+        }
+    }
+    if source.page_count != inspection.page_count {
         return Err(format!(
             "page count changed: source {}, output {}",
-            source.page_count, output.page_count
+            source.page_count, inspection.page_count
         )
         .into());
     }
-    for (source_page, output_page) in source.pages.iter().zip(&output.pages) {
-        if (source_page.width_points - output_page.width_points).abs() > 0.01
-            || (source_page.height_points - output_page.height_points).abs() > 0.01
-            || source_page.rotation != output_page.rotation
-        {
-            return Err(format!("page {} dimensions or rotation changed", source_page.page).into());
+    for (source_page, output_page) in source.pages.iter().zip(&inspection.pages) {
+        if source_page != output_page {
+            return Err(format!("page {} geometry changed", source_page.page).into());
         }
     }
     if let Some(minimum) = resolved.manifest.min_output_bytes {
-        if output.bytes < minimum {
-            return Err(format!("output is too small: {} < {minimum} bytes", output.bytes).into());
-        }
-    }
-    if let Some(maximum) = resolved.manifest.max_output_bytes {
-        if output.bytes > maximum {
-            return Err(format!("output is too large: {} > {maximum} bytes", output.bytes).into());
-        }
-    }
-
-    let document = Document::load(&resolved.output)
-        .map_err(|error| format!("{}: {error}", resolved.output.display()))?;
-    for (index, operation) in resolved.manifest.operations.iter().enumerate() {
-        let target_page = match operation {
-            Operation::Image { page, .. } | Operation::Text { page, .. } => *page,
-        };
-        let page = page_id(&document, target_page)?;
-        let contents = document.get_page_content(page);
-        let marker = format!("document-packet:op-{}", index + 1);
-        if !contents
-            .windows(marker.len())
-            .any(|window| window == marker.as_bytes())
-        {
+        if inspection.bytes < minimum {
             return Err(format!(
-                "operation {} marker is missing on page {target_page}",
-                index + 1
+                "output is too small: {} < {minimum} bytes",
+                inspection.bytes
             )
             .into());
         }
-        if matches!(operation, Operation::Image { .. }) {
-            let resource_name = format!("DPImg{}", index + 1);
-            let resources = cloned_page_resources(&document, page)?;
-            let xobjects = nested_dictionary(&document, &resources, b"XObject")?;
-            if xobjects.get(resource_name.as_bytes()).is_err() {
-                return Err(format!("operation {} image resource is missing", index + 1).into());
-            }
+    }
+    if let Some(maximum) = resolved.manifest.max_output_bytes {
+        if inspection.bytes > maximum {
+            return Err(format!(
+                "output is too large: {} > {maximum} bytes",
+                inspection.bytes
+            )
+            .into());
         }
+    }
+    for (&page, overlays) in plan {
+        verify_page(&output.document, output.page_ids[&page], overlays)
+            .map_err(|error| Error::Target(format!("page {page}: {error}")))?;
     }
     Ok(PacketReport {
         source_file: resolved.source.clone(),
-        source_sha256: source.sha256,
+        source_sha256: source.sha256.clone(),
         output_file: resolved.output.clone(),
-        output_sha256: output.sha256,
-        output_bytes: output.bytes,
-        page_count: output.page_count,
+        output_sha256: inspection.sha256.clone(),
+        output_bytes: inspection.bytes,
+        page_count: inspection.page_count,
         operation_count: resolved.manifest.operations.len(),
     })
 }
 
-fn render_pdf(pdf: &Path, output_dir: &Path, prefix: &str, dpi: u32) -> Result<RenderReport> {
-    inspect_pdf(pdf)?;
-    fs::create_dir_all(output_dir)
-        .map_err(|error| other(format!("{}: {error}", output_dir.display())))?;
-    for entry in fs::read_dir(output_dir).map_err(other)? {
-        let entry = entry.map_err(other)?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if rendered_page_number(&name, prefix).is_some() {
-            fs::remove_file(entry.path()).map_err(other)?;
+fn verify_page(document: &Document, page: ObjectId, overlays: &[Overlay<'_>]) -> Result<()> {
+    type ResourceNames = &'static [(&'static [u8], &'static [u8])];
+
+    let contents = page_contents(document, page)?;
+    let start = contents
+        .len()
+        .checked_sub(overlays.len())
+        .ok_or_else(|| "missing overlay content streams".to_string())?;
+    let resources = cloned_page_resources(document, page)?;
+    for (overlay, object) in overlays.iter().zip(&contents[start..]) {
+        let stream = resolve_object(document, object)?
+            .as_stream()
+            .map_err(|error| error.to_string())?;
+        // The exact commands and marker must match, in manifest order, after original content.
+        // Generated overlay streams are uncompressed.
+        if stream.dict.has(b"Filter") || stream.content != overlay.content() {
+            return Err(format!(
+                "operation {} content does not match the manifest",
+                overlay.number
+            )
+            .into());
+        }
+        let (category, names): (&[u8], ResourceNames) = match overlay.operation {
+            Operation::Image { .. } => {
+                (b"XObject", &[(b"Type", b"XObject"), (b"Subtype", b"Image")])
+            }
+            Operation::Text { .. } => (
+                b"Font",
+                &[
+                    (b"Type", b"Font"),
+                    (b"Subtype", b"Type1"),
+                    (b"BaseFont", b"Helvetica"),
+                ],
+            ),
+        };
+        let category = nested_dictionary(document, &resources, category)?;
+        let matches = category
+            .get(overlay.resource.as_bytes())
+            .ok()
+            .and_then(|value| resolve_object(document, value).ok())
+            .and_then(|value| match value {
+                Object::Dictionary(dictionary)
+                    if matches!(overlay.operation, Operation::Text { .. }) =>
+                {
+                    Some(dictionary)
+                }
+                Object::Stream(stream) if matches!(overlay.operation, Operation::Image { .. }) => {
+                    Some(&stream.dict)
+                }
+                _ => None,
+            })
+            .is_some_and(|dictionary| {
+                names.iter().all(|(key, name)| {
+                    dictionary
+                        .get(key)
+                        .ok()
+                        .and_then(|value| value.as_name().ok())
+                        == Some(*name)
+                })
+            });
+        if !matches {
+            return Err(format!(
+                "operation {} resource {} is missing or invalid",
+                overlay.number, overlay.resource
+            )
+            .into());
         }
     }
-    let output_prefix = output_dir.join(prefix);
+    Ok(())
+}
+
+fn render_pdf(pdf: &Path, output_dir: &Path, prefix: &str, dpi: u32) -> Result<RenderReport> {
+    let inspection = pdf::inspect_pdf(pdf, false)?;
+    let input = fs::canonicalize(pdf).map_err(|error| format!("{}: {error}", pdf.display()))?;
+    fs::create_dir_all(output_dir)
+        .map_err(|error| other(format!("{}: {error}", output_dir.display())))?;
+    let output_root = fs::canonicalize(output_dir)
+        .map_err(|error| other(format!("{}: {error}", output_dir.display())))?;
+    let named_input = pdf
+        .parent()
+        .zip(pdf.file_name())
+        .and_then(|(parent, name)| {
+            let parent = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            fs::canonicalize(parent)
+                .ok()
+                .map(|parent| parent.join(name))
+        });
+    let replaces_input = |name: &str| {
+        let destination = output_root.join(name);
+        destination == input || named_input.as_ref() == Some(&destination)
+    };
+    let staging = tempfile::tempdir_in(&output_root)
+        .map_err(|error| other(format!("{}: {error}", output_dir.display())))?;
     let status = Command::new("pdftoppm")
         .arg("-png")
         .arg("-r")
         .arg(dpi.to_string())
-        .arg(pdf)
-        .arg(&output_prefix)
+        .arg(&input)
+        .arg(staging.path().join("page"))
         .status()
         .map_err(|error| other(format!("failed to run pdftoppm: {error}")))?;
     if !status.success() {
         return Err(format!("pdftoppm exited with {status}").into());
     }
-    let mut rendered = fs::read_dir(output_dir)
-        .map_err(other)?
-        .filter_map(|entry| entry.ok())
-        .filter_map(|entry| {
-            let name = entry.file_name();
-            let page = rendered_page_number(&name.to_string_lossy(), prefix)?;
-            Some((page, entry.path()))
-        })
-        .collect::<Vec<_>>();
+    let mut rendered = Vec::new();
+    for entry in fs::read_dir(staging.path()).map_err(other)? {
+        let entry = entry.map_err(other)?;
+        if let Some(page) = rendered_page_number(&entry.file_name().to_string_lossy(), "page") {
+            rendered.push((page, entry.path()));
+        }
+    }
     rendered.sort_by_key(|(page, _)| *page);
-    if rendered.is_empty() {
-        return Err("pdftoppm produced no PNG pages".to_string().into());
+    if rendered.len() != inspection.page_count
+        || rendered
+            .iter()
+            .enumerate()
+            .any(|(index, (page, _))| *page as usize != index + 1)
+    {
+        return Err(format!(
+            "pdftoppm did not produce all {} expected PNG pages",
+            inspection.page_count
+        )
+        .into());
+    }
+    if rendered
+        .iter()
+        .any(|(page, _)| replaces_input(&format!("{prefix}-{page:03}.png")))
+    {
+        return Err("rendered pages would overwrite the input PDF"
+            .to_string()
+            .into());
     }
     let mut pages = Vec::with_capacity(rendered.len());
-    for (page, source) in &rendered {
-        let destination = output_dir.join(format!("{prefix}-{page:03}.png"));
-        if source != &destination {
-            fs::rename(source, &destination).map_err(other)?;
-        }
+    let mut retained = std::collections::BTreeSet::new();
+    for (page, source) in rendered {
+        let name = format!("{prefix}-{page:03}.png");
+        let destination = output_dir.join(&name);
+        fs::rename(source, &destination)
+            .map_err(|error| other(format!("{}: {error}", destination.display())))?;
+        retained.insert(name);
         pages.push(RenderedPage {
-            page: *page,
+            page,
             image_file: destination,
         });
+    }
+    for entry in fs::read_dir(output_dir).map_err(other)? {
+        let entry = entry.map_err(other)?;
+        let name = entry.file_name();
+        if let Some(name) = name.to_str() {
+            if rendered_page_number(name, prefix).is_some()
+                && !retained.contains(name)
+                && !replaces_input(name)
+                && !entry.file_type().map_err(other)?.is_dir()
+            {
+                fs::remove_file(entry.path()).map_err(other)?;
+            }
+        }
     }
     Ok(RenderReport {
         output_dir: output_dir.to_path_buf(),
@@ -711,10 +857,14 @@ fn render_pdf(pdf: &Path, output_dir: &Path, prefix: &str, dpi: u32) -> Result<R
 }
 
 fn rendered_page_number(name: &str, prefix: &str) -> Option<u32> {
-    name.strip_prefix(&format!("{prefix}-"))?
-        .strip_suffix(".png")?
-        .parse()
-        .ok()
+    let digits = name
+        .strip_prefix(prefix)?
+        .strip_prefix('-')?
+        .strip_suffix(".png")?;
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 #[cfg(test)]
@@ -770,6 +920,7 @@ mod tests {
                 source: source.clone(),
                 output: output.clone(),
                 expected_source_sha256: Some(sha256(&source).unwrap()),
+                expected_output_sha256: None,
                 expected_page_count: Some(1),
                 min_output_bytes: Some(100),
                 max_output_bytes: None,
@@ -793,7 +944,7 @@ mod tests {
             },
             source,
             output,
-            operation_images: BTreeMap::from([(0, signature)]),
+            manifest_file: directory.path().join("manifest.json"),
         };
         let report = apply_manifest(&resolved).unwrap();
         assert_eq!(report.page_count, 1);
@@ -802,7 +953,7 @@ mod tests {
         verify_manifest(&resolved).unwrap();
 
         let output_document = Document::load(&resolved.output).unwrap();
-        let output_page = page_id(&output_document, 1).unwrap();
+        let output_page = output_document.get_pages()[&1];
         let contents = output_document
             .get_object(output_page)
             .unwrap()
@@ -823,7 +974,7 @@ mod tests {
                 .clone()
         };
         assert_eq!(stream_data(&contents[0]), b"q\n");
-        assert_eq!(stream_data(&contents[2]), b"Q\n");
+        assert_eq!(stream_data(&contents[2]), b"\nQ\n");
         assert!(
             String::from_utf8_lossy(&stream_data(&contents[3])).contains("document-packet:op-1")
         );
