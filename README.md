@@ -19,34 +19,33 @@
 
 # document-packet
 
-PDF 原本を変更せず、検査・ページ画像化・画像/テキストの overlay・完成物検証を再現可能な JSON manifest で行う Rust CLI。
+Use a JSON manifest to inspect a PDF, add images and text to a copy, and verify the result.
+The CLI checks the source SHA-256 digest and rejects output paths that point to the source.
 
-- **原本を書き換えない**: overlay は別ファイルに出力し、source と output が同じ manifest は拒否する。
-- **ハッシュで原本を固定する**: manifest に原本の SHA-256 を書き、一致しないときは処理しない。
-- **適用と同時に検証する**: `apply-manifest` は書き出した PDF を `verify-manifest` と同じ手順で検査する。
-- **目で確かめられる**: `render-pages` で全ページを PNG にして、完成物を確認できる。
-
-典型的な流れ:
-
-1. `pdf describe-pdf` で原本のページ数・サイズ・SHA-256 を調べる。
-2. 署名画像や日付の位置を manifest に書く。
-3. `manifest apply-manifest` で overlay を適用し、検証する。
-4. `pdf render-pages` で完成物を PNG にして目視確認する。
+1. Run `pdf describe-pdf` to get the page count, dimensions and SHA-256 digest.
+2. Record the digest and the positions of the signature image and date in the manifest.
+3. Run `manifest apply-manifest` to write the overlays and run the same checks as `manifest verify-manifest`.
+4. Run `pdf render-pages` to inspect each finished page as a PNG.
 
 ## Install
 
-Nix の flake から実行する。flake の package は Poppler (`pdftoppm`) を wrapper の PATH に含む。
+```sh
+cargo install document-packet
+```
+
+For `render-pages`, install Poppler and put `pdftoppm` on your `PATH`.
+The Nix package includes a wrapper that sets this up for you.
 
 ```sh
 nix run github:conao3/rust-document-packet -- pdf describe-pdf --pdf-file input.pdf
 nix profile install github:conao3/rust-document-packet
 ```
 
-`cargo build --release` でもビルドできる。この場合 `render-pages` には PATH 上の `pdftoppm` が要る。
+You can also build from source with `cargo build --release`.
 
 ## Commands
 
-入力は AWS CLI と同じ文法で受ける: `document-packet [global options] <command> <subcommand> [--parameter value ...]`。
+Use the AWS CLI command structure `document-packet [global options] <command> <subcommand> [--parameter value ...]`.
 
 ```sh
 document-packet pdf describe-pdf --pdf-file input.pdf --page-geometry
@@ -55,12 +54,12 @@ document-packet manifest apply-manifest --manifest-file .claude-dev/task/documen
 document-packet manifest verify-manifest --manifest-file .claude-dev/task/document-packet.json
 ```
 
-| command | subcommand | parameters | 出力 |
+| command | subcommand | parameters | output |
 |---|---|---|---|
 | `pdf` | `describe-pdf` | `--pdf-file`, `--page-geometry` (optional) | `PdfFile`, `Sha256`, `Bytes`, `PageCount`, `Pages[].{Page, WidthPoints, HeightPoints, Rotation}` |
-| `pdf` | `render-pages` | `--pdf-file`, `--output-dir`, `--prefix` (既定 `page`), `--dpi` (既定 144、72〜600) | `OutputDir`, `PageCount`, `Pages[].{Page, ImageFile}` |
+| `pdf` | `render-pages` | `--pdf-file`, `--output-dir`, `--prefix` (default `page`), `--dpi` (default 144, range 72–600) | `OutputDir`, `PageCount`, `Pages[].{Page, ImageFile}` |
 | `manifest` | `apply-manifest` | `--manifest-file` | `SourceFile`, `SourceSha256`, `OutputFile`, `OutputSha256`, `OutputBytes`, `PageCount`, `OperationCount` |
-| `manifest` | `verify-manifest` | `--manifest-file` | `apply-manifest` と同じ |
+| `manifest` | `verify-manifest` | `--manifest-file` | Same as `apply-manifest` |
 
 ### Page geometry
 
@@ -75,20 +74,19 @@ rotation, and `UserUnit` (default `1`). The existing `WidthPoints` and
 `render-pages` uses Poppler (`pdftoppm`) to write `<prefix>-NNN.png`.
 It keeps previous renders until Poppler has produced a complete page set.
 
-### 共通の文法
+### Common options
 
-- グローバルオプション: `--output json|text|table` (既定 `json`)、`--debug`、`--version`。どの位置に置いてもよい。
-- `help` は各階層で使える: `document-packet help`、`document-packet pdf help`、`document-packet pdf describe-pdf help`。
-- パラメータはすべて `--kebab-case` の名前付き。値の先頭が `file://` なら、そのファイルの中身 (末尾の改行 1 つを除く) を値として読む。
-- 出力のキーは PascalCase。値は `document-packet pdf describe-pdf --pdf-file input.pdf | jq -r '.Pages[0].WidthPoints'` のように取り出す。
-- 終了コード:
+- Place `--output json|text|table` (default `json`), `--debug` or `--version` anywhere.
+- Run `document-packet help`, `document-packet pdf help` or `document-packet pdf describe-pdf help` for help at each level.
+- Use named `--kebab-case` parameters. A value starting with `file://` reads the file and strips one trailing newline.
+- Output keys use PascalCase. For example, run `document-packet pdf describe-pdf --pdf-file input.pdf | jq -r '.Pages[0].WidthPoints'`.
 
-| code | 意味 |
+| Exit code | Meaning |
 |---|---|
-| 0 | 成功 |
-| 252 | コマンドの文法・パラメータの誤り |
-| 254 | 処理対象側の誤り (PDF・manifest が読めない、hash・ページ構造・サイズの不一致、`pdftoppm` の失敗) |
-| 255 | それ以外 (出力の書き込み失敗、`pdftoppm` が起動できない等) |
+| 0 | Success |
+| 252 | Invalid command syntax or parameters |
+| 254 | Unreadable PDF or manifest, digest, page layout or size mismatch, or failed `pdftoppm` command |
+| 255 | Other errors, including failure to write output or start `pdftoppm` |
 
 ## Manifest
 
@@ -105,7 +103,7 @@ rejected. Coordinates and sizes are rounded to four decimal places.
   "schema": 1,
   "source": "../../projects/example/contract.pdf",
   "output": "../../projects/example/contract-signed.pdf",
-  "expected_source_sha256": "<document-packet pdf describe-pdf の Sha256>",
+  "expected_source_sha256": "<Sha256 from document-packet pdf describe-pdf>",
   "expected_page_count": 12,
   "min_output_bytes": 1000,
   "max_output_bytes": 20000000,
@@ -145,7 +143,7 @@ pin the exact approved bytes. Hash fields accept uppercase or lowercase hex.
 Pins may need updating after a change to inputs or the writer. External PDF
 editors can also rewrite overlay streams and cause verification to fail.
 
-署名画像を使うこと自体の承認はこのツールの外で行う。manifest と完成 PDF をユーザーが確認してから外部送信する。
+Obtain permission to use a signature image separately. Have the user review the manifest and finished PDF before sending either file.
 
 ## Development
 
@@ -155,8 +153,20 @@ nix develop -c cargo clippy --all-targets -- -D warnings
 nix develop -c cargo test
 ```
 
-整形は `nix fmt` (treefmt) で行う。
+Run `nix fmt` to format the project with treefmt.
+
+## Release
+
+Once crates.io Trusted Publishing is configured for `release.yml`, maintainers can
+publish a patch release from `master` with GitHub CLI.
+
+```sh
+gh workflow run release.yml --repo conao3/rust-document-packet --ref master -f version_bump=patch
+```
+
+Use `minor` or `major` for larger version bumps. The workflow updates Cargo and Nix,
+pushes the commit and annotated tag together, publishes the crate and creates a GitHub Release.
 
 ## License
 
-Apache-2.0。全文は [LICENSE](LICENSE)。
+Apache-2.0. See [LICENSE](LICENSE).
