@@ -54,6 +54,12 @@ impl Pdf {
             .map_err(|error| Error::target(format!("{}: {error}", path.display())))?;
         let document = Document::load_mem(&bytes)
             .map_err(|error| Error::target(format!("{}: {error}", path.display())))?;
+        if document.is_encrypted() || document.was_encrypted() || document.trailer.has(b"Encrypt") {
+            return Err(Error::target(format!(
+                "{}: encrypted PDFs are not supported",
+                path.display()
+            )));
+        }
         let page_ids = document.get_pages();
         if page_ids.is_empty() {
             return Err(Error::target(format!(

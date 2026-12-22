@@ -1,19 +1,24 @@
 use std::{
     collections::BTreeMap,
     fs,
-    io::Write,
-    path::{Path, PathBuf},
+    io::{self, Write},
+    path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use image::GenericImageView;
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::{
     error::{Error, Result},
     manifest::{Manifest, Operation, ResolvedManifest, resolve_path},
-    pdf::{Pdf, PdfInspection, digest, inherited_optional, resolve_object},
+    pdf::{Pdf, PdfInspection, inherited_optional, resolve_object},
 };
+
+const MAX_IMAGE_DIMENSION: u32 = 16_384;
+const MAX_IMAGE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "PascalCase")]
@@ -66,10 +71,26 @@ impl Overlay<'_> {
     }
 }
 
+struct HashWriter(Sha256);
+
+impl Write for HashWriter {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.0.update(buffer);
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 fn sha256(path: &Path) -> Result<String> {
-    let bytes =
-        fs::read(path).map_err(|error| Error::target(format!("{}: {error}", path.display())))?;
-    Ok(digest(&bytes))
+    let mut file = fs::File::open(path)
+        .map_err(|error| Error::target(format!("{}: {error}", path.display())))?;
+    let mut writer = HashWriter(Sha256::new());
+    io::copy(&mut file, &mut writer)
+        .map_err(|error| Error::target(format!("{}: {error}", path.display())))?;
+    Ok(hex::encode(writer.0.finalize()))
 }
 
 fn cloned_page_resources(document: &Document, page: ObjectId) -> Result<Dictionary> {
@@ -157,21 +178,35 @@ fn unused_name(dictionary: &Dictionary, stem: &str) -> String {
 }
 
 pub(crate) fn install_image(document: &mut Document, image_path: &Path) -> Result<ObjectId> {
-    let image = image::open(image_path)
+    let mut reader = image::ImageReader::open(image_path)
+        .and_then(image::ImageReader::with_guessed_format)
+        .map_err(|error| Error::target(format!("{}: {error}", image_path.display())))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_IMAGE_ALLOC_BYTES);
+    reader.limits(limits);
+    let image = reader
+        .decode()
         .map_err(|error| Error::target(format!("{}: {error}", image_path.display())))?;
     let (width, height) = image.dimensions();
-    let rgba = image.to_rgba8();
-    let pixels = rgba.len() / 4;
-    let mut rgb = Vec::with_capacity(pixels * 3);
-    let mut alpha = Vec::with_capacity(pixels);
-    let mut has_alpha = false;
-    for pixel in rgba.pixels() {
-        rgb.extend_from_slice(&pixel.0[..3]);
-        alpha.push(pixel.0[3]);
-        has_alpha |= pixel.0[3] != 255;
-    }
+    let (rgb, alpha) = if image.color().has_alpha() {
+        let rgba = image.to_rgba8();
+        let pixels = rgba.len() / 4;
+        let mut rgb = Vec::with_capacity(pixels * 3);
+        let mut alpha = Vec::with_capacity(pixels);
+        let mut has_alpha = false;
+        for pixel in rgba.pixels() {
+            rgb.extend_from_slice(&pixel.0[..3]);
+            alpha.push(pixel.0[3]);
+            has_alpha |= pixel.0[3] != 255;
+        }
+        (rgb, has_alpha.then_some(alpha))
+    } else {
+        (image.into_rgb8().into_raw(), None)
+    };
 
-    let smask = if has_alpha {
+    let smask = if let Some(alpha) = alpha {
         let mut stream = Stream::new(
             dictionary! {
                 "Type" => "XObject",
@@ -296,20 +331,109 @@ pub(crate) fn check_source(resolved: &ResolvedManifest, source: &Pdf) -> Result<
     Ok(())
 }
 
+fn normalize_target_path(path: &Path) -> Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| Error::other(format!("{}: {error}", path.display())))?
+            .join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::RootDir => normalized.push(Path::new("/")),
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::CurDir => (),
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Normal(segment) => {
+                normalized.push(segment);
+                if fs::symlink_metadata(&normalized)
+                    .is_ok_and(|metadata| metadata.file_type().is_symlink())
+                {
+                    if let Ok(canonical) = fs::canonicalize(&normalized) {
+                        normalized = canonical;
+                    }
+                }
+            }
+        }
+    }
+    Ok(normalized)
+}
+
+fn default_file_permissions(parent: &Path) -> Result<fs::Permissions> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    for attempt in 0..64 {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let probe = parent.join(format!(".document-packet-perm-{pid}-{seq}-{attempt}"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+        {
+            Ok(file) => {
+                let permissions = file.metadata().map(|metadata| metadata.permissions());
+                let _ = fs::remove_file(&probe);
+                return permissions
+                    .map_err(|error| Error::other(format!("{}: {error}", parent.display())));
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(Error::other(format!("{}: {error}", parent.display()))),
+        }
+    }
+    Err(Error::other(format!(
+        "{}: failed to probe default file permissions",
+        parent.display()
+    )))
+}
+
 pub(crate) fn protect_inputs(
     resolved: &ResolvedManifest,
     plan: &BTreeMap<u32, Vec<Overlay<'_>>>,
 ) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
-    let output = match fs::metadata(&resolved.output) {
-        Ok(metadata) if metadata.is_file() => metadata,
+
+    let inputs = [
+        (resolved.source.clone(), false),
+        (resolved.manifest_file.clone(), true),
+    ]
+    .into_iter()
+    .chain(
+        plan.values()
+            .flatten()
+            .filter_map(|overlay| overlay.image_path(resolved))
+            .map(|path| (path, false)),
+    )
+    .collect::<Vec<_>>();
+
+    let output = match fs::symlink_metadata(&resolved.output) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            if let Ok(target) = fs::canonicalize(&resolved.output) {
+                for (input, _) in &inputs {
+                    if fs::canonicalize(input).ok().as_ref() == Some(&target) {
+                        return Err(Error::target(format!(
+                            "output must not refer to input file {}",
+                            input.display()
+                        )));
+                    }
+                }
+            }
+            return Err(Error::target(format!(
+                "{}: output must not be a symlink",
+                resolved.output.display()
+            )));
+        }
+        Ok(metadata) if metadata.is_file() => Some(metadata),
         Ok(_) => {
             return Err(Error::other(format!(
                 "{}: output must be a regular file",
                 resolved.output.display()
             )));
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => {
             return Err(Error::other(format!(
                 "{}: {error}",
@@ -317,21 +441,41 @@ pub(crate) fn protect_inputs(
             )));
         }
     };
-    for input in [resolved.source.clone(), resolved.manifest_file.clone()]
-        .into_iter()
-        .chain(
-            plan.values()
-                .flatten()
-                .filter_map(|overlay| overlay.image_path(resolved)),
-        )
-    {
-        let metadata = fs::metadata(&input)
-            .map_err(|error| Error::target(format!("{}: {error}", input.display())))?;
-        if (output.dev(), output.ino()) == (metadata.dev(), metadata.ino()) {
-            return Err(Error::target(format!(
-                "output must not refer to input file {}",
-                input.display()
-            )));
+
+    let normalized_output = normalize_target_path(&resolved.output)?;
+    for (input, allow_missing) in inputs {
+        match fs::metadata(&input) {
+            Ok(metadata) => {
+                if let Some(output) = &output {
+                    if (output.dev(), output.ino()) == (metadata.dev(), metadata.ino()) {
+                        return Err(Error::target(format!(
+                            "output must not refer to input file {}",
+                            input.display()
+                        )));
+                    }
+                }
+                let canonical_input = fs::canonicalize(&input)
+                    .map_err(|error| Error::target(format!("{}: {error}", input.display())))?;
+                if normalized_output == canonical_input {
+                    return Err(Error::target(format!(
+                        "output must not refer to input file {}",
+                        input.display()
+                    )));
+                }
+            }
+            Err(error) if allow_missing && error.kind() == io::ErrorKind::NotFound => {
+                if let Ok(normalized_input) = normalize_target_path(&input) {
+                    if normalized_output == normalized_input {
+                        return Err(Error::target(format!(
+                            "output must not refer to input file {}",
+                            input.display()
+                        )));
+                    }
+                }
+            }
+            Err(error) => {
+                return Err(Error::target(format!("{}: {error}", input.display())));
+            }
         }
     }
     Ok(())
@@ -416,9 +560,26 @@ pub(crate) fn apply_manifest(resolved: &ResolvedManifest) -> Result<PacketReport
         return Err(Error::target("source PDF changed while applying manifest"));
     }
     protect_inputs(resolved, &plan)?;
+    let permissions = match fs::metadata(&resolved.output) {
+        Ok(metadata) => metadata.permissions(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => default_file_permissions(parent)?,
+        Err(error) => {
+            return Err(Error::other(format!(
+                "{}: {error}",
+                resolved.output.display()
+            )));
+        }
+    };
+    temporary
+        .as_file()
+        .set_permissions(permissions)
+        .map_err(|error| Error::other(format!("{}: {error}", resolved.output.display())))?;
     temporary
         .persist(&resolved.output)
         .map_err(|error| Error::other(format!("{}: {}", resolved.output.display(), error.error)))?;
+    fs::File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| Error::other(format!("{}: {error}", parent.display())))?;
     Ok(report)
 }
 

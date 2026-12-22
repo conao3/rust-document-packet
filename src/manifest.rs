@@ -1,11 +1,14 @@
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct Manifest {
@@ -59,9 +62,17 @@ pub(crate) struct ResolvedManifest {
 }
 
 pub(crate) fn load_manifest(path: &Path) -> Result<ResolvedManifest> {
-    let raw = fs::read_to_string(path)
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut bytes))
         .map_err(|error| Error::target(format!("{}: {error}", path.display())))?;
-    let manifest: Manifest = serde_json::from_str(&raw)
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(Error::target(format!(
+            "{}: manifest exceeds maximum size of {MAX_MANIFEST_BYTES} bytes",
+            path.display()
+        )));
+    }
+    let manifest: Manifest = serde_json::from_slice(&bytes)
         .map_err(|error| Error::target(format!("{}: {error}", path.display())))?;
     if manifest.schema != 1 {
         return Err(Error::target(format!(

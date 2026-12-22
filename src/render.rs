@@ -117,7 +117,7 @@ pub(crate) fn render_pdf(
             if rendered_page_number(name, prefix).is_some()
                 && !retained.contains(name)
                 && !replaces_input(name)
-                && !entry.file_type().map_err(Error::other)?.is_dir()
+                && entry.file_type().map_err(Error::other)?.is_file()
             {
                 fs::remove_file(entry.path()).map_err(Error::other)?;
             }

@@ -101,15 +101,31 @@ struct ManifestArgs {
     manifest_file: PathBuf,
 }
 
+const MAX_PARAMFILE_BYTES: u64 = 1024 * 1024;
+
 /// Reads a `file://` path; standard input is read from the inherited descriptor, because
 /// reopening `/dev/stdin` fails with `Permission denied` when stdin is a pipe owned by sshd.
 fn read_paramfile(path: &str) -> std::io::Result<String> {
+    use std::io::Read;
+
+    let mut bytes = Vec::new();
     if matches!(path, "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0") {
-        let mut content = String::new();
-        std::io::Read::read_to_string(&mut std::io::stdin(), &mut content)?;
-        return Ok(content);
+        std::io::stdin()
+            .take(MAX_PARAMFILE_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+    } else {
+        fs::File::open(path)?
+            .take(MAX_PARAMFILE_BYTES + 1)
+            .read_to_end(&mut bytes)?;
     }
-    fs::read_to_string(path)
+    if bytes.len() as u64 > MAX_PARAMFILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("parameter file exceeds maximum size of {MAX_PARAMFILE_BYTES} bytes"),
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
 fn read_value(raw: &str) -> std::result::Result<String, String> {
