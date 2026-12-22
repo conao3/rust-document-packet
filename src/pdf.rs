@@ -8,7 +8,7 @@ use lopdf::{Document, Object, ObjectId};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::{Error, Result};
+use crate::error::{Error, Result};
 
 pub(crate) struct Pdf {
     pub document: Document,
@@ -50,18 +50,22 @@ struct PageGeometry {
 
 impl Pdf {
     pub fn load(path: &Path) -> Result<Self> {
-        let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-        let document =
-            Document::load_mem(&bytes).map_err(|error| format!("{}: {error}", path.display()))?;
+        let bytes = fs::read(path)
+            .map_err(|error| Error::target(format!("{}: {error}", path.display())))?;
+        let document = Document::load_mem(&bytes)
+            .map_err(|error| Error::target(format!("{}: {error}", path.display())))?;
         let page_ids = document.get_pages();
         if page_ids.is_empty() {
-            return Err(format!("{}: PDF has no pages", path.display()).into());
+            return Err(Error::target(format!(
+                "{}: PDF has no pages",
+                path.display()
+            )));
         }
         let pages = page_ids
             .iter()
             .map(|(&page, &id)| {
                 inspect_page(&document, page, id).map_err(|error| {
-                    Error::Target(format!("{}: page {page}: {error}", path.display()))
+                    Error::target(format!("{}: page {page}: {error}", path.display()))
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -96,7 +100,7 @@ pub(crate) fn inspect_pdf(path: &Path, include_geometry: bool) -> Result<PdfInsp
 
 fn inspect_page(document: &Document, page: u32, id: ObjectId) -> Result<PageInspection> {
     let media = inherited_optional(document, id, b"MediaBox")?
-        .ok_or_else(|| "missing MediaBox".to_string())?;
+        .ok_or_else(|| Error::target("missing MediaBox"))?;
     let media_box = rectangle(document, media, "MediaBox")?;
     let crop_box = match inherited_optional(document, id, b"CropBox")? {
         Some(crop) => rectangle(document, crop, "CropBox")?,
@@ -109,27 +113,23 @@ fn inspect_page(document: &Document, page: u32, id: ObjectId) -> Result<PageInsp
         crop_box[3].min(media_box[3]),
     ];
     if visible_box[0] >= visible_box[2] || visible_box[1] >= visible_box[3] {
-        return Err("CropBox does not intersect MediaBox".to_string().into());
+        return Err(Error::target("CropBox does not intersect MediaBox"));
     }
     let rotation = match inherited_optional(document, id, b"Rotate")? {
         Some(Object::Integer(rotation)) if rotation % 90 == 0 => *rotation,
         Some(_) => {
-            return Err("Rotate must be an integer multiple of 90"
-                .to_string()
-                .into());
+            return Err(Error::target("Rotate must be an integer multiple of 90"));
         }
         None => 0,
     };
     // Unlike the page boxes and rotation, UserUnit is not inherited.
-    let dict = document
-        .get_dictionary(id)
-        .map_err(|error| error.to_string())?;
+    let dict = document.get_dictionary(id).map_err(Error::target)?;
     let user_unit = match attribute(document, dict, b"UserUnit")? {
         Some(object) => number(object, "UserUnit")?,
         None => 1.0,
     };
     if user_unit <= 0.0 {
-        return Err("UserUnit must be positive".to_string().into());
+        return Err(Error::target("UserUnit must be positive"));
     }
     let width_points = media_box[2] - media_box[0];
     let height_points = media_box[3] - media_box[1];
@@ -147,9 +147,7 @@ fn inspect_page(document: &Document, page: u32, id: ObjectId) -> Result<PageInsp
     .into_iter()
     .all(|extent| extent.is_finite() && extent > 0.0)
     {
-        return Err("page extents must be finite and positive"
-            .to_string()
-            .into());
+        return Err(Error::target("page extents must be finite and positive"));
     }
     Ok(PageInspection {
         page,
@@ -170,15 +168,17 @@ fn inspect_page(document: &Document, page: u32, id: ObjectId) -> Result<PageInsp
 fn rectangle(document: &Document, object: &Object, label: &str) -> Result<[f64; 4]> {
     let values = object
         .as_array()
-        .map_err(|_| format!("{label} must be an array"))?;
+        .map_err(|_| Error::target(format!("{label} must be an array")))?;
     let [x0, y0, x1, y1] = values.as_slice() else {
-        return Err(format!("{label} must contain four numbers").into());
+        return Err(Error::target(format!("{label} must contain four numbers")));
     };
     let [x0, y0, x1, y1] = [x0, y0, x1, y1]
         .map(|value| resolve_object(document, value).and_then(|value| number(value, label)));
     let (x0, y0, x1, y1) = (x0?, y0?, x1?, y1?);
     if x0 == x1 || y0 == y1 {
-        return Err(format!("{label} must have positive width and height").into());
+        return Err(Error::target(format!(
+            "{label} must have positive width and height"
+        )));
     }
     Ok([x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)])
 }
@@ -187,7 +187,9 @@ fn number(object: &Object, label: &str) -> Result<f64> {
     match object {
         Object::Integer(value) => Ok(*value as f64),
         Object::Real(value) if value.is_finite() => Ok(*value),
-        _ => Err(format!("{label} must contain finite PDF numbers").into()),
+        _ => Err(Error::target(format!(
+            "{label} must contain finite PDF numbers"
+        ))),
     }
 }
 
@@ -213,15 +215,12 @@ pub(crate) fn inherited_optional<'a>(
     let mut seen = BTreeSet::new();
     loop {
         if !seen.insert(id) {
-            return Err(format!(
+            return Err(Error::target(format!(
                 "cycle while resolving inherited {}",
                 String::from_utf8_lossy(key)
-            )
-            .into());
+            )));
         }
-        let dictionary = document
-            .get_dictionary(id)
-            .map_err(|error| error.to_string())?;
+        let dictionary = document.get_dictionary(id).map_err(Error::target)?;
         if let Some(value) = attribute(document, dictionary, key)? {
             return Ok(Some(value));
         }
@@ -229,9 +228,7 @@ pub(crate) fn inherited_optional<'a>(
             Ok(Object::Null) | Err(_) => return Ok(None),
             Ok(Object::Reference(parent)) => id = *parent,
             Ok(_) => {
-                return Err("page Parent must be an indirect reference"
-                    .to_string()
-                    .into());
+                return Err(Error::target("page Parent must be an indirect reference"));
             }
         }
     }
@@ -239,9 +236,7 @@ pub(crate) fn inherited_optional<'a>(
 
 pub(crate) fn resolve_object<'a>(document: &'a Document, object: &'a Object) -> Result<&'a Object> {
     match object {
-        Object::Reference(id) => document
-            .get_object(*id)
-            .map_err(|error| error.to_string().into()),
+        Object::Reference(id) => document.get_object(*id).map_err(Error::target),
         other => Ok(other),
     }
 }

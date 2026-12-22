@@ -5,7 +5,11 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::{
-    Error, Result, apply_manifest, load_manifest, pdf::inspect_pdf, render_pdf, verify_manifest,
+    error::{Error, Result},
+    manifest::load_manifest,
+    packet::{apply_manifest, verify_manifest},
+    pdf::inspect_pdf,
+    render::render_pdf,
 };
 
 #[derive(Parser)]
@@ -166,7 +170,7 @@ fn run(argv: Vec<OsString>) -> Result<()> {
         .map(|argument| {
             argument
                 .into_string()
-                .map_err(|argument| Error::Usage(format!("argument is not UTF-8: {argument:?}")))
+                .map_err(|argument| Error::usage(format!("argument is not UTF-8: {argument:?}")))
         })
         .collect::<Result<Vec<_>>>()?;
     rewrite_help(&mut argv);
@@ -250,13 +254,13 @@ fn execute(command: Commands) -> Result<Value> {
 }
 
 fn to_value<T: Serialize>(value: &T) -> Result<Value> {
-    serde_json::to_value(value).map_err(|error| Error::Other(error.to_string()))
+    serde_json::to_value(value).map_err(Error::other)
 }
 
 fn print_json(value: &Value) -> Result<()> {
     println!(
         "{}",
-        serde_json::to_string_pretty(value).map_err(|error| Error::Other(error.to_string()))?
+        serde_json::to_string_pretty(value).map_err(Error::other)?
     );
     Ok(())
 }
