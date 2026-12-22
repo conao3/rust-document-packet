@@ -28,13 +28,20 @@ jobs:
 
       - uses: cachix/install-nix-action@v32.1.1
       - name: Check formatting
-        run: nix develop --command cargo fmt --all --check
+        run: |
+          nix fmt -- --ci
+          nix develop --command cargo fmt --all --check
 
       - name: Lint
         run: nix develop --command cargo clippy --locked --all-targets -- -D warnings
 
       - name: Test
+        env:
+          DOCUMENT_PACKET_REQUIRE_POPPLER: '1'
         run: nix develop --command cargo test --locked
 
       - name: Build
-        run: nix develop --command cargo build --locked
+        run: |
+          nix develop --command cargo build --locked
+          nix build
+          ./result/bin/document-packet --version

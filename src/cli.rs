@@ -36,7 +36,7 @@ thread_local! {
 #[command(
     name = "document-packet",
     version,
-    about = "Build and verify PDF document packets",
+    about = "Reproducible PDF inspection, overlays, rendering, and verification via JSON manifests",
     disable_help_subcommand = true,
     after_help = "Run `document-packet <command> help` or `document-packet <command> <subcommand> help` for details."
 )]

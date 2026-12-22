@@ -65,7 +65,9 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           sed -i "0,/^version = \".*\"/s//version = \"$VERSION\"/" Cargo.toml
-          sed -i -E "s/^([[:space:]]*)version = \".*\";/\1version = \"$VERSION\";/" flake.nix
+          sed -i -E "0,/^[[:space:]]*version = \".*\";/s/^([[:space:]]*)version = \".*\";/\1version = \"$VERSION\";/" flake.nix
+          grep -qxF "version = \"$VERSION\"" Cargo.toml
+          grep -Eq "^[[:space:]]*version = \"$VERSION\";$" flake.nix
           nix develop --command cargo update --workspace
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

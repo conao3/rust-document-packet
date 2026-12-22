@@ -2,9 +2,21 @@
 name = "document-packet"
 version = "0.1.1"
 edition = "2021"
-description = "Reproducible PDF inspection, rendering, overlays, and verification"
+description = "Reproducible PDF inspection, overlays, rendering, and verification via JSON manifests"
 license = "Apache-2.0"
+homepage = "https://github.com/conao3/rust-document-packet"
 repository = "https://github.com/conao3/rust-document-packet"
+readme = "README.md"
+keywords = ["pdf", "cli", "manifest", "overlay", "verification"]
+categories = ["command-line-utilities"]
+include = [
+    "src/**/*",
+    "tests/**/*",
+    "Cargo.toml",
+    "Cargo.lock",
+    "LICENSE",
+    "README.md",
+]
 
 [[bin]]
 name = "document-packet"
