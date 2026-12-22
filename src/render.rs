@@ -89,10 +89,9 @@ pub(crate) fn render_pdf(
             inspection.page_count
         )));
     }
-    if rendered
-        .iter()
-        .any(|(page, _)| replaces_input(&format!("{prefix}-{page:03}.png")))
-    {
+    if rendered.iter().any(|(page, _)| {
+        replaces_input(&format_page_filename(prefix, *page, inspection.page_count))
+    }) {
         return Err(Error::target(
             "rendered pages would overwrite the input PDF",
         ));
@@ -100,7 +99,7 @@ pub(crate) fn render_pdf(
     let mut pages = Vec::with_capacity(rendered.len());
     let mut retained = BTreeSet::new();
     for (page, source) in rendered {
-        let name = format!("{prefix}-{page:03}.png");
+        let name = format_page_filename(prefix, page, inspection.page_count);
         let destination = output_dir.join(&name);
         fs::rename(source, &destination)
             .map_err(|error| Error::other(format!("{}: {error}", destination.display())))?;
@@ -128,6 +127,11 @@ pub(crate) fn render_pdf(
         page_count: pages.len(),
         pages,
     })
+}
+
+pub(crate) fn format_page_filename(prefix: &str, page: u32, page_count: usize) -> String {
+    let width = page_count.to_string().len().max(3);
+    format!("{prefix}-{page:0width$}.png")
 }
 
 pub(crate) fn rendered_page_number(name: &str, prefix: &str) -> Option<u32> {

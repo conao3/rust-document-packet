@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Write},
     path::{Component, Path, PathBuf},
@@ -19,6 +19,7 @@ use crate::{
 
 const MAX_IMAGE_DIMENSION: u32 = 16_384;
 const MAX_IMAGE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_RESOURCE_DEPTH: usize = 64;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "PascalCase")]
@@ -177,7 +178,14 @@ fn unused_name(dictionary: &Dictionary, stem: &str) -> String {
         .expect("resource names are finite")
 }
 
-pub(crate) fn install_image(document: &mut Document, image_path: &Path) -> Result<ObjectId> {
+pub(crate) struct EncodedImage {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) rgb: Vec<u8>,
+    pub(crate) alpha: Option<Vec<u8>>,
+}
+
+pub(crate) fn decode_overlay_image(image_path: &Path) -> Result<EncodedImage> {
     let mut reader = image::ImageReader::open(image_path)
         .and_then(image::ImageReader::with_guessed_format)
         .map_err(|error| Error::target(format!("{}: {error}", image_path.display())))?;
@@ -205,18 +213,47 @@ pub(crate) fn install_image(document: &mut Document, image_path: &Path) -> Resul
     } else {
         (image.into_rgb8().into_raw(), None)
     };
+    Ok(EncodedImage {
+        width,
+        height,
+        rgb,
+        alpha,
+    })
+}
 
-    let smask = if let Some(alpha) = alpha {
+fn decode_overlay_images(
+    resolved: &ResolvedManifest,
+    plan: &BTreeMap<u32, Vec<Overlay<'_>>>,
+) -> Result<BTreeMap<usize, EncodedImage>> {
+    let mut encoded = BTreeMap::new();
+    for (&page, overlays) in plan {
+        for overlay in overlays {
+            if let Some(image_path) = overlay.image_path(resolved) {
+                let image = decode_overlay_image(&image_path).map_err(|error| {
+                    Error::target(format!(
+                        "page {page}: operation {}: {error}",
+                        overlay.number
+                    ))
+                })?;
+                encoded.insert(overlay.number, image);
+            }
+        }
+    }
+    Ok(encoded)
+}
+
+pub(crate) fn install_image(document: &mut Document, encoded: &EncodedImage) -> Result<ObjectId> {
+    let smask = if let Some(alpha) = &encoded.alpha {
         let mut stream = Stream::new(
             dictionary! {
                 "Type" => "XObject",
                 "Subtype" => "Image",
-                "Width" => width as i64,
-                "Height" => height as i64,
+                "Width" => encoded.width as i64,
+                "Height" => encoded.height as i64,
                 "ColorSpace" => "DeviceGray",
                 "BitsPerComponent" => 8,
             },
-            alpha,
+            alpha.clone(),
         );
         stream.compress().map_err(Error::target)?;
         Some(document.add_object(stream))
@@ -227,15 +264,15 @@ pub(crate) fn install_image(document: &mut Document, image_path: &Path) -> Resul
     let mut image_dictionary = dictionary! {
         "Type" => "XObject",
         "Subtype" => "Image",
-        "Width" => width as i64,
-        "Height" => height as i64,
+        "Width" => encoded.width as i64,
+        "Height" => encoded.height as i64,
         "ColorSpace" => "DeviceRGB",
         "BitsPerComponent" => 8,
     };
     if let Some(smask) = smask {
         image_dictionary.set("SMask", Object::Reference(smask));
     }
-    let mut stream = Stream::new(image_dictionary, rgb);
+    let mut stream = Stream::new(image_dictionary, encoded.rgb.clone());
     stream.compress().map_err(Error::target)?;
     Ok(document.add_object(stream))
 }
@@ -481,11 +518,278 @@ pub(crate) fn protect_inputs(
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CanonicalObject {
+    Null,
+    Boolean(bool),
+    Integer(i64),
+    Real(u64),
+    Name(Vec<u8>),
+    String(Vec<u8>),
+    Array(Vec<CanonicalObject>),
+    Dictionary(BTreeMap<Vec<u8>, CanonicalObject>),
+    Stream {
+        dict: BTreeMap<Vec<u8>, CanonicalObject>,
+        content: Vec<u8>,
+    },
+    Cycle(usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StreamSnapshot {
+    dict: BTreeMap<Vec<u8>, CanonicalObject>,
+    content: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PageSnapshot {
+    contents: Vec<StreamSnapshot>,
+    other_resources: BTreeMap<Vec<u8>, CanonicalObject>,
+    had_font_dict: bool,
+    fonts: BTreeMap<Vec<u8>, CanonicalObject>,
+    had_xobject_dict: bool,
+    xobjects: BTreeMap<Vec<u8>, CanonicalObject>,
+}
+
+fn canonicalize_object(
+    document: &Document,
+    object: &Object,
+    active: &mut Vec<ObjectId>,
+) -> Result<CanonicalObject> {
+    let mut current = object;
+    let mut target_id = None;
+    let mut seen = BTreeSet::new();
+    while let Object::Reference(id) = current {
+        if !seen.insert(*id) {
+            return Err(Error::target(format!(
+                "cycle while resolving indirect reference {} {}",
+                id.0, id.1
+            )));
+        }
+        target_id = Some(*id);
+        current = document
+            .objects
+            .get(id)
+            .ok_or_else(|| Error::target(format!("missing indirect object {} {}", id.0, id.1)))?;
+    }
+    if let Some(id) = target_id {
+        if let Some(depth) = active.iter().position(|&ancestor| ancestor == id) {
+            return Ok(CanonicalObject::Cycle(depth));
+        }
+        if active.len() >= MAX_RESOURCE_DEPTH {
+            return Err(Error::target("PDF resource nesting exceeds limit"));
+        }
+        active.push(id);
+        let result = canonicalize_direct_object(document, current, active);
+        active.pop();
+        return result;
+    }
+    canonicalize_direct_object(document, current, active)
+}
+
+fn canonicalize_direct_object(
+    document: &Document,
+    object: &Object,
+    active: &mut Vec<ObjectId>,
+) -> Result<CanonicalObject> {
+    match object {
+        Object::Null => Ok(CanonicalObject::Null),
+        Object::Boolean(value) => Ok(CanonicalObject::Boolean(*value)),
+        Object::Integer(value) => Ok(CanonicalObject::Integer(*value)),
+        Object::Real(value) => Ok(CanonicalObject::Real(if *value == 0.0 {
+            0.0_f64.to_bits()
+        } else {
+            value.to_bits()
+        })),
+        Object::Name(value) => Ok(CanonicalObject::Name(value.clone())),
+        Object::String(value, _) => Ok(CanonicalObject::String(value.clone())),
+        Object::Array(items) => items
+            .iter()
+            .map(|item| canonicalize_object(document, item, active))
+            .collect::<Result<Vec<_>>>()
+            .map(CanonicalObject::Array),
+        Object::Dictionary(dictionary) => Ok(CanonicalObject::Dictionary(canonicalize_dictionary(
+            document, dictionary, None, active,
+        )?)),
+        Object::Stream(stream) => Ok(CanonicalObject::Stream {
+            dict: canonicalize_dictionary(document, &stream.dict, Some(b"Length"), active)?,
+            content: stream.content.clone(),
+        }),
+        Object::Reference(_) => unreachable!("indirect references are resolved before dispatch"),
+    }
+}
+
+fn canonicalize_dictionary(
+    document: &Document,
+    dictionary: &Dictionary,
+    skip_key: Option<&[u8]>,
+    active: &mut Vec<ObjectId>,
+) -> Result<BTreeMap<Vec<u8>, CanonicalObject>> {
+    let mut entries = BTreeMap::new();
+    for (key, value) in dictionary {
+        if skip_key == Some(key.as_slice()) {
+            continue;
+        }
+        let canonical = canonicalize_object(document, value, active)?;
+        if canonical != CanonicalObject::Null {
+            entries.insert(key.clone(), canonical);
+        }
+    }
+    Ok(entries)
+}
+
+fn snapshot_stream(document: &Document, object: &Object) -> Result<StreamSnapshot> {
+    let stream = resolve_object(document, object)?
+        .as_stream()
+        .map_err(Error::target)?;
+    Ok(StreamSnapshot {
+        dict: canonicalize_dictionary(document, &stream.dict, Some(b"Length"), &mut Vec::new())?,
+        content: stream.content.clone(),
+    })
+}
+
+fn has_non_null_entry(document: &Document, dictionary: &Dictionary, key: &[u8]) -> Result<bool> {
+    match dictionary.get(key) {
+        Ok(value) => Ok(!matches!(resolve_object(document, value)?, Object::Null)),
+        Err(_) => Ok(false),
+    }
+}
+
+fn snapshot_page(document: &Document, page_id: ObjectId) -> Result<PageSnapshot> {
+    let contents = page_contents(document, page_id)?
+        .iter()
+        .map(|object| snapshot_stream(document, object))
+        .collect::<Result<Vec<_>>>()?;
+    let resources = cloned_page_resources(document, page_id)?;
+    let mut other_resources = BTreeMap::new();
+    for (key, value) in &resources {
+        if key == b"Font" || key == b"XObject" {
+            continue;
+        }
+        let canonical = canonicalize_object(document, value, &mut Vec::new())?;
+        if canonical != CanonicalObject::Null {
+            other_resources.insert(key.clone(), canonical);
+        }
+    }
+    let had_font_dict = has_non_null_entry(document, &resources, b"Font")?;
+    let font_dict = nested_dictionary(document, &resources, b"Font")?;
+    let fonts = canonicalize_dictionary(document, &font_dict, None, &mut Vec::new())?;
+    let had_xobject_dict = has_non_null_entry(document, &resources, b"XObject")?;
+    let xobject_dict = nested_dictionary(document, &resources, b"XObject")?;
+    let xobjects = canonicalize_dictionary(document, &xobject_dict, None, &mut Vec::new())?;
+    Ok(PageSnapshot {
+        contents,
+        other_resources,
+        had_font_dict,
+        fonts,
+        had_xobject_dict,
+        xobjects,
+    })
+}
+
+fn snapshot_pages(pdf: &Pdf) -> Result<BTreeMap<u32, PageSnapshot>> {
+    pdf.page_ids
+        .iter()
+        .map(|(&page, &id)| {
+            snapshot_page(&pdf.document, id)
+                .map(|snapshot| (page, snapshot))
+                .map_err(|error| Error::target(format!("page {page}: {error}")))
+        })
+        .collect()
+}
+
+fn stream_decoded_bytes(stream: &Stream) -> Result<Vec<u8>> {
+    if stream.dict.has(b"Filter") {
+        stream.decompressed_content().map_err(Error::target)
+    } else {
+        Ok(stream.content.clone())
+    }
+}
+
+fn dict_name<'a>(
+    document: &'a Document,
+    dictionary: &'a Dictionary,
+    key: &[u8],
+) -> Option<&'a [u8]> {
+    dictionary
+        .get(key)
+        .ok()
+        .and_then(|value| resolve_object(document, value).ok())
+        .and_then(|value| value.as_name().ok())
+}
+
+fn dict_i64(document: &Document, dictionary: &Dictionary, key: &[u8]) -> Option<i64> {
+    dictionary
+        .get(key)
+        .ok()
+        .and_then(|value| resolve_object(document, value).ok())
+        .and_then(|value| value.as_i64().ok())
+}
+
+fn has_only_allowed_image_keys(dictionary: &Dictionary, allow_smask: bool) -> bool {
+    dictionary.iter().all(|(key, _)| {
+        matches!(
+            key.as_slice(),
+            b"Type"
+                | b"Subtype"
+                | b"Width"
+                | b"Height"
+                | b"ColorSpace"
+                | b"BitsPerComponent"
+                | b"Filter"
+                | b"Length"
+        ) || (allow_smask && key.as_slice() == b"SMask")
+    })
+}
+
+fn verify_image_xobject(
+    document: &Document,
+    stream: &Stream,
+    encoded: &EncodedImage,
+) -> Result<bool> {
+    let dict = &stream.dict;
+    if !has_only_allowed_image_keys(dict, true)
+        || dict_name(document, dict, b"Type") != Some(b"XObject")
+        || dict_name(document, dict, b"Subtype") != Some(b"Image")
+        || dict_i64(document, dict, b"Width") != Some(encoded.width as i64)
+        || dict_i64(document, dict, b"Height") != Some(encoded.height as i64)
+        || dict_name(document, dict, b"ColorSpace") != Some(b"DeviceRGB")
+        || dict_i64(document, dict, b"BitsPerComponent") != Some(8)
+    {
+        return Ok(false);
+    }
+    if stream_decoded_bytes(stream)? != encoded.rgb {
+        return Ok(false);
+    }
+    match (&encoded.alpha, dict.get(b"SMask")) {
+        (Some(expected_alpha), Ok(smask_ref)) => {
+            let Object::Stream(smask) = resolve_object(document, smask_ref)? else {
+                return Ok(false);
+            };
+            let smask_dict = &smask.dict;
+            if !has_only_allowed_image_keys(smask_dict, false)
+                || dict_name(document, smask_dict, b"Type") != Some(b"XObject")
+                || dict_name(document, smask_dict, b"Subtype") != Some(b"Image")
+                || dict_i64(document, smask_dict, b"Width") != Some(encoded.width as i64)
+                || dict_i64(document, smask_dict, b"Height") != Some(encoded.height as i64)
+                || dict_name(document, smask_dict, b"ColorSpace") != Some(b"DeviceGray")
+                || dict_i64(document, smask_dict, b"BitsPerComponent") != Some(8)
+            {
+                return Ok(false);
+            }
+            Ok(stream_decoded_bytes(smask)? == *expected_alpha)
+        }
+        (Some(_), Err(_)) => Ok(false),
+        (None, Ok(smask_ref)) => Ok(matches!(resolve_object(document, smask_ref)?, Object::Null)),
+        (None, Err(_)) => Ok(true),
+    }
+}
+
 pub(crate) fn overlay_page(
     document: &mut Document,
     page: ObjectId,
     overlays: &[Overlay<'_>],
-    resolved: &ResolvedManifest,
+    encoded_images: &BTreeMap<usize, EncodedImage>,
 ) -> Result<()> {
     let original = page_contents(document, page)?;
     let mut contents = Vec::with_capacity(original.len() + overlays.len() + 2);
@@ -498,11 +802,14 @@ pub(crate) fn overlay_page(
     let mut fonts = None;
     let mut images = None;
     for overlay in overlays {
-        if let Some(image_path) = overlay.image_path(resolved) {
+        if matches!(overlay.operation, Operation::Image { .. }) {
             if images.is_none() {
                 images = Some(nested_dictionary(document, &resources, b"XObject")?);
             }
-            let id = install_image(document, &image_path)
+            let encoded = encoded_images
+                .get(&overlay.number)
+                .expect("decoded overlay image");
+            let id = install_image(document, encoded)
                 .map_err(|error| Error::target(format!("operation {}: {error}", overlay.number)))?;
             images
                 .as_mut()
@@ -530,13 +837,15 @@ pub(crate) fn apply_manifest(resolved: &ResolvedManifest) -> Result<PacketReport
     check_source(resolved, &source)?;
     let plan = overlay_plan(&resolved.manifest, &source)?;
     protect_inputs(resolved, &plan)?;
+    let source_snapshots = snapshot_pages(&source)?;
+    let encoded_images = decode_overlay_images(resolved, &plan)?;
     let Pdf {
         mut document,
         inspection,
         page_ids,
     } = source;
     for (&page, overlays) in &plan {
-        overlay_page(&mut document, page_ids[&page], overlays, resolved)
+        overlay_page(&mut document, page_ids[&page], overlays, &encoded_images)
             .map_err(|error| Error::target(format!("page {page}: {error}")))?;
     }
     let parent = resolved
@@ -555,7 +864,14 @@ pub(crate) fn apply_manifest(resolved: &ResolvedManifest) -> Result<PacketReport
     temporary.as_file_mut().flush().map_err(Error::other)?;
     temporary.as_file().sync_all().map_err(Error::other)?;
     let candidate = Pdf::load(temporary.path())?;
-    let report = verify_output(resolved, &inspection, &candidate, &plan)?;
+    let report = verify_output(
+        resolved,
+        &inspection,
+        &source_snapshots,
+        &candidate,
+        &plan,
+        &encoded_images,
+    )?;
     if sha256(&resolved.source)? != report.source_sha256 {
         return Err(Error::target("source PDF changed while applying manifest"));
     }
@@ -588,14 +904,25 @@ pub(crate) fn verify_manifest(resolved: &ResolvedManifest) -> Result<PacketRepor
     check_source(resolved, &source)?;
     let plan = overlay_plan(&resolved.manifest, &source)?;
     let output = Pdf::load(&resolved.output)?;
-    verify_output(resolved, &source.inspection, &output, &plan)
+    let source_snapshots = snapshot_pages(&source)?;
+    let encoded_images = decode_overlay_images(resolved, &plan)?;
+    verify_output(
+        resolved,
+        &source.inspection,
+        &source_snapshots,
+        &output,
+        &plan,
+        &encoded_images,
+    )
 }
 
 pub(crate) fn verify_output(
     resolved: &ResolvedManifest,
     source: &PdfInspection,
+    source_snapshots: &BTreeMap<u32, PageSnapshot>,
     output: &Pdf,
     plan: &BTreeMap<u32, Vec<Overlay<'_>>>,
+    encoded_images: &BTreeMap<usize, EncodedImage>,
 ) -> Result<PacketReport> {
     let inspection = &output.inspection;
     if let Some(expected) = &resolved.manifest.expected_output_sha256 {
@@ -636,9 +963,19 @@ pub(crate) fn verify_output(
             )));
         }
     }
-    for (&page, overlays) in plan {
-        verify_page(&output.document, output.page_ids[&page], overlays)
-            .map_err(|error| Error::target(format!("page {page}: {error}")))?;
+    for (&page, &page_id) in &output.page_ids {
+        let overlays = plan.get(&page).map_or(&[][..], Vec::as_slice);
+        let snapshot = source_snapshots
+            .get(&page)
+            .ok_or_else(|| Error::target(format!("page {page}: missing source snapshot")))?;
+        verify_page(
+            &output.document,
+            page_id,
+            snapshot,
+            overlays,
+            encoded_images,
+        )
+        .map_err(|error| Error::target(format!("page {page}: {error}")))?;
     }
     Ok(PacketReport {
         source_file: resolved.source.clone(),
@@ -654,16 +991,17 @@ pub(crate) fn verify_output(
 pub(crate) fn verify_page(
     document: &Document,
     page: ObjectId,
+    snapshot: &PageSnapshot,
     overlays: &[Overlay<'_>],
+    encoded_images: &BTreeMap<usize, EncodedImage>,
 ) -> Result<()> {
-    type ResourceNames = &'static [(&'static [u8], &'static [u8])];
-
     let contents = page_contents(document, page)?;
     let start = contents
         .len()
         .checked_sub(overlays.len())
         .ok_or_else(|| Error::target("missing overlay content streams"))?;
     let resources = cloned_page_resources(document, page)?;
+
     for (overlay, object) in overlays.iter().zip(&contents[start..]) {
         let stream = resolve_object(document, object)?
             .as_stream()
@@ -676,44 +1014,38 @@ pub(crate) fn verify_page(
                 overlay.number
             )));
         }
-        let (category, names): (&[u8], ResourceNames) = match overlay.operation {
+        let matches = match overlay.operation {
             Operation::Image { .. } => {
-                (b"XObject", &[(b"Type", b"XObject"), (b"Subtype", b"Image")])
-            }
-            Operation::Text { .. } => (
-                b"Font",
-                &[
-                    (b"Type", b"Font"),
-                    (b"Subtype", b"Type1"),
-                    (b"BaseFont", b"Helvetica"),
-                ],
-            ),
-        };
-        let category = nested_dictionary(document, &resources, category)?;
-        let matches = category
-            .get(overlay.resource.as_bytes())
-            .ok()
-            .and_then(|value| resolve_object(document, value).ok())
-            .and_then(|value| match value {
-                Object::Dictionary(dictionary)
-                    if matches!(overlay.operation, Operation::Text { .. }) =>
+                let encoded = encoded_images
+                    .get(&overlay.number)
+                    .ok_or_else(|| Error::target("missing decoded overlay image"))?;
+                let xobjects = nested_dictionary(document, &resources, b"XObject")?;
+                match xobjects
+                    .get(overlay.resource.as_bytes())
+                    .ok()
+                    .and_then(|value| resolve_object(document, value).ok())
                 {
-                    Some(dictionary)
+                    Some(Object::Stream(stream)) => {
+                        verify_image_xobject(document, stream, encoded)?
+                    }
+                    _ => false,
                 }
-                Object::Stream(stream) if matches!(overlay.operation, Operation::Image { .. }) => {
-                    Some(&stream.dict)
-                }
-                _ => None,
-            })
-            .is_some_and(|dictionary| {
-                names.iter().all(|(key, name)| {
-                    dictionary
-                        .get(key)
-                        .ok()
-                        .and_then(|value| value.as_name().ok())
-                        == Some(*name)
-                })
-            });
+            }
+            Operation::Text { .. } => {
+                let fonts = nested_dictionary(document, &resources, b"Font")?;
+                fonts
+                    .get(overlay.resource.as_bytes())
+                    .ok()
+                    .and_then(|value| resolve_object(document, value).ok())
+                    .and_then(|value| value.as_dict().ok())
+                    .is_some_and(|dictionary| {
+                        dictionary.len() == 3
+                            && dict_name(document, dictionary, b"Type") == Some(b"Font")
+                            && dict_name(document, dictionary, b"Subtype") == Some(b"Type1")
+                            && dict_name(document, dictionary, b"BaseFont") == Some(b"Helvetica")
+                    })
+            }
+        };
         if !matches {
             return Err(Error::target(format!(
                 "operation {} resource {} is missing or invalid",
@@ -721,6 +1053,104 @@ pub(crate) fn verify_page(
             )));
         }
     }
+
+    let prefix = &contents[..start];
+    if overlays.is_empty() || snapshot.contents.is_empty() {
+        if prefix.len() != snapshot.contents.len() {
+            return Err(Error::target("original content streams were modified"));
+        }
+        for (object, expected) in prefix.iter().zip(&snapshot.contents) {
+            if snapshot_stream(document, object)? != *expected {
+                return Err(Error::target("original content streams were modified"));
+            }
+        }
+    } else {
+        if prefix.len() != snapshot.contents.len() + 2 {
+            return Err(Error::target("original content streams were modified"));
+        }
+        let open = snapshot_stream(document, &prefix[0])?;
+        let close = snapshot_stream(document, &prefix[prefix.len() - 1])?;
+        if !open.dict.is_empty()
+            || open.content != b"q\n"
+            || !close.dict.is_empty()
+            || close.content != b"\nQ\n"
+        {
+            return Err(Error::target("original content streams were modified"));
+        }
+        for (object, expected) in prefix[1..prefix.len() - 1].iter().zip(&snapshot.contents) {
+            if snapshot_stream(document, object)? != *expected {
+                return Err(Error::target("original content streams were modified"));
+            }
+        }
+    }
+
+    let mut other_resources = BTreeMap::new();
+    for (key, value) in &resources {
+        if key == b"Font" || key == b"XObject" {
+            continue;
+        }
+        let canonical = canonicalize_object(document, value, &mut Vec::new())?;
+        if canonical != CanonicalObject::Null {
+            other_resources.insert(key.clone(), canonical);
+        }
+    }
+    if other_resources != snapshot.other_resources {
+        return Err(Error::target("page Resources were modified"));
+    }
+
+    let added_fonts = overlays
+        .iter()
+        .filter(|overlay| matches!(overlay.operation, Operation::Text { .. }))
+        .map(|overlay| overlay.resource.as_bytes())
+        .collect::<BTreeSet<_>>();
+    let added_xobjects = overlays
+        .iter()
+        .filter(|overlay| matches!(overlay.operation, Operation::Image { .. }))
+        .map(|overlay| overlay.resource.as_bytes())
+        .collect::<BTreeSet<_>>();
+
+    if added_fonts.is_empty()
+        && !snapshot.had_font_dict
+        && has_non_null_entry(document, &resources, b"Font")?
+    {
+        return Err(Error::target("page Font resources were modified"));
+    }
+    let out_font_dict = nested_dictionary(document, &resources, b"Font")?;
+    let mut preserved_fonts = BTreeMap::new();
+    for (key, value) in &out_font_dict {
+        if added_fonts.contains(key.as_slice()) {
+            continue;
+        }
+        let canonical = canonicalize_object(document, value, &mut Vec::new())?;
+        if canonical != CanonicalObject::Null {
+            preserved_fonts.insert(key.clone(), canonical);
+        }
+    }
+    if preserved_fonts != snapshot.fonts {
+        return Err(Error::target("page Font resources were modified"));
+    }
+
+    if added_xobjects.is_empty()
+        && !snapshot.had_xobject_dict
+        && has_non_null_entry(document, &resources, b"XObject")?
+    {
+        return Err(Error::target("page XObject resources were modified"));
+    }
+    let out_xobject_dict = nested_dictionary(document, &resources, b"XObject")?;
+    let mut preserved_xobjects = BTreeMap::new();
+    for (key, value) in &out_xobject_dict {
+        if added_xobjects.contains(key.as_slice()) {
+            continue;
+        }
+        let canonical = canonicalize_object(document, value, &mut Vec::new())?;
+        if canonical != CanonicalObject::Null {
+            preserved_xobjects.insert(key.clone(), canonical);
+        }
+    }
+    if preserved_xobjects != snapshot.xobjects {
+        return Err(Error::target("page XObject resources were modified"));
+    }
+
     Ok(())
 }
 

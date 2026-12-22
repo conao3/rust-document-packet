@@ -123,6 +123,15 @@ fn inspect_page(document: &Document, page: u32, id: ObjectId) -> Result<PageInsp
     }
     let rotation = match inherited_optional(document, id, b"Rotate")? {
         Some(Object::Integer(rotation)) if rotation % 90 == 0 => *rotation,
+        Some(Object::Real(rotation))
+            if rotation.is_finite()
+                && rotation.fract() == 0.0
+                && *rotation >= i64::MIN as f64
+                && *rotation < i64::MAX as f64
+                && (*rotation as i64) % 90 == 0 =>
+        {
+            *rotation as i64
+        }
         Some(_) => {
             return Err(Error::target("Rotate must be an integer multiple of 90"));
         }
@@ -240,9 +249,22 @@ pub(crate) fn inherited_optional<'a>(
     }
 }
 
-pub(crate) fn resolve_object<'a>(document: &'a Document, object: &'a Object) -> Result<&'a Object> {
-    match object {
-        Object::Reference(id) => document.get_object(*id).map_err(Error::target),
-        other => Ok(other),
+pub(crate) fn resolve_object<'a>(
+    document: &'a Document,
+    mut object: &'a Object,
+) -> Result<&'a Object> {
+    let mut seen = BTreeSet::new();
+    while let Object::Reference(id) = object {
+        if !seen.insert(*id) {
+            return Err(Error::target(format!(
+                "cycle while resolving indirect reference {} {}",
+                id.0, id.1
+            )));
+        }
+        object = document
+            .objects
+            .get(id)
+            .ok_or_else(|| Error::target(format!("missing indirect object {} {}", id.0, id.1)))?;
     }
+    Ok(object)
 }

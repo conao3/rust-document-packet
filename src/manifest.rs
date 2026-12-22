@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
 
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_COORDINATE_OR_EXTENT: f64 = 1_000_000.0;
 
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct Manifest {
@@ -141,8 +142,13 @@ pub(crate) fn load_manifest(path: &Path) -> Result<ResolvedManifest> {
         if page == 0
             || !x.is_finite()
             || !y.is_finite()
+            || x.abs() > MAX_COORDINATE_OR_EXTENT
+            || y.abs() > MAX_COORDINATE_OR_EXTENT
             || dimensions.iter().any(|value| {
-                !value.is_finite() || *value <= 0.0 || format!("{value:.4}") == "0.0000"
+                !value.is_finite()
+                    || *value <= 0.0
+                    || *value > MAX_COORDINATE_OR_EXTENT
+                    || format!("{value:.4}") == "0.0000"
             })
         {
             return Err(Error::target(format!(
