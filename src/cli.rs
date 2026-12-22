@@ -1,4 +1,10 @@
-use std::{ffi::OsString, fs, path::PathBuf};
+use std::{
+    cell::Cell,
+    ffi::OsString,
+    fs,
+    io::{self, Read, Write},
+    path::PathBuf,
+};
 
 use clap::{ArgMatches, Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
@@ -12,6 +18,20 @@ use crate::{
     render::render_pdf,
 };
 
+const MAX_PARAMFILE_BYTES: u64 = 1024 * 1024;
+const VALUE_OPTIONS: &[&str] = &[
+    "--output",
+    "--pdf-file",
+    "--output-dir",
+    "--prefix",
+    "--dpi",
+    "--manifest-file",
+];
+
+thread_local! {
+    static STDIN_CONSUMED: Cell<bool> = const { Cell::new(false) };
+}
+
 #[derive(Parser)]
 #[command(
     name = "document-packet",
@@ -23,8 +43,20 @@ use crate::{
 struct Cli {
     #[arg(long, global = true, value_enum, default_value_t = OutputFormat::Json, help = "Output format")]
     output: OutputFormat,
-    #[arg(long, global = true, help = "Print debug logs to stderr")]
+    #[arg(
+        long,
+        global = true,
+        overrides_with = "no_debug",
+        help = "Print debug logs to stderr"
+    )]
     debug: bool,
+    #[arg(
+        long,
+        global = true,
+        overrides_with = "debug",
+        help = "Disable debug logs"
+    )]
+    no_debug: bool,
     #[command(subcommand)]
     command: Commands,
 }
@@ -64,8 +96,18 @@ enum ManifestCommands {
 struct DescribePdfArgs {
     #[arg(long, value_name = "PATH", value_parser = parse_value::<PathBuf>, help = "PDF to inspect")]
     pdf_file: PathBuf,
-    #[arg(long, help = "Include page boxes and visible display dimensions")]
+    #[arg(
+        long,
+        overrides_with = "no_page_geometry",
+        help = "Include page boxes and visible display dimensions"
+    )]
     page_geometry: bool,
+    #[arg(
+        long,
+        overrides_with = "page_geometry",
+        help = "Omit page boxes and visible display dimensions"
+    )]
+    no_page_geometry: bool,
 }
 
 #[derive(Args)]
@@ -101,16 +143,23 @@ struct ManifestArgs {
     manifest_file: PathBuf,
 }
 
-const MAX_PARAMFILE_BYTES: u64 = 1024 * 1024;
+fn reset_stdin_state() {
+    STDIN_CONSUMED.with(|consumed| consumed.set(false));
+}
 
 /// Reads a `file://` path; standard input is read from the inherited descriptor, because
 /// reopening `/dev/stdin` fails with `Permission denied` when stdin is a pipe owned by sshd.
-fn read_paramfile(path: &str) -> std::io::Result<String> {
-    use std::io::Read;
-
+fn read_paramfile(path: &str) -> io::Result<String> {
     let mut bytes = Vec::new();
     if matches!(path, "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0") {
-        std::io::stdin()
+        let already_used = STDIN_CONSUMED.with(|consumed| consumed.replace(true));
+        if already_used {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "stdin parameter file can only be used once",
+            ));
+        }
+        io::stdin()
             .take(MAX_PARAMFILE_BYTES + 1)
             .read_to_end(&mut bytes)?;
     } else {
@@ -119,19 +168,24 @@ fn read_paramfile(path: &str) -> std::io::Result<String> {
             .read_to_end(&mut bytes)?;
     }
     if bytes.len() as u64 > MAX_PARAMFILE_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
             format!("parameter file exceeds maximum size of {MAX_PARAMFILE_BYTES} bytes"),
         ));
     }
-    String::from_utf8(bytes)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+    String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 fn read_value(raw: &str) -> std::result::Result<String, String> {
     match raw.strip_prefix("file://") {
         Some(path) => read_paramfile(path)
-            .map(|content| content.strip_suffix('\n').unwrap_or(&content).to_string())
+            .map(|content| {
+                content
+                    .strip_suffix("\r\n")
+                    .or_else(|| content.strip_suffix('\n'))
+                    .unwrap_or(&content)
+                    .to_string()
+            })
             .map_err(|error| format!("{path}: {error}")),
         None => Ok(raw.to_string()),
     }
@@ -167,6 +221,18 @@ fn parse_prefix(raw: &str) -> std::result::Result<String, String> {
     Ok(prefix)
 }
 
+fn write_stdout(text: &str) -> Result<()> {
+    let mut stdout = io::stdout().lock();
+    match stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.flush())
+    {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => Err(Error::other(format!("failed to write stdout: {error}"))),
+    }
+}
+
 pub(crate) fn main() -> i32 {
     match run(std::env::args_os().collect()) {
         Ok(()) => 0,
@@ -180,7 +246,8 @@ pub(crate) fn main() -> i32 {
     }
 }
 
-fn run(argv: Vec<OsString>) -> Result<()> {
+pub(crate) fn run(argv: Vec<OsString>) -> Result<()> {
+    reset_stdin_state();
     let mut argv = argv
         .into_iter()
         .map(|argument| {
@@ -194,38 +261,42 @@ fn run(argv: Vec<OsString>) -> Result<()> {
         Ok(cli) => cli,
         Err(error) => return clap_exit(error),
     };
-    if cli.debug {
+    let debug = cli.debug && !cli.no_debug;
+    if debug {
         eprintln!("debug: argv {argv:?}");
     }
-    let value = execute(cli.command)?;
+    let value = execute(cli.command, debug)?;
     match cli.output {
         OutputFormat::Json => print_json(&value),
         OutputFormat::Text => {
             let mut lines = Vec::new();
             text_lines(&value, None, &mut lines);
-            for line in lines {
-                println!("{line}");
+            let mut output = lines.join("\n");
+            if !lines.is_empty() {
+                output.push('\n');
             }
-            Ok(())
+            write_stdout(&output)
         }
-        OutputFormat::Table => {
-            print!("{}", table(&value, &table_title(&argv)));
-            Ok(())
-        }
+        OutputFormat::Table => write_stdout(&table(&value, &table_title(&argv))),
     }
 }
 
-fn rewrite_help(argv: &mut [String]) {
+pub(crate) fn rewrite_help(argv: &mut [String]) {
+    if argv.iter().skip(1).any(|argument| argument == "--") {
+        return;
+    }
     let length = argv.len();
-    if length >= 2 && argv[length - 1] == "help" && !argv[length - 2].starts_with('-') {
+    if length >= 2
+        && argv[length - 1] == "help"
+        && !VALUE_OPTIONS.contains(&argv[length - 2].as_str())
+    {
         argv[length - 1] = "--help".to_string();
     }
 }
 
 fn clap_exit(error: clap::Error) -> Result<()> {
     if error.exit_code() == 0 {
-        print!("{error}");
-        return Ok(());
+        return write_stdout(&error.to_string());
     }
     Err(Error::Clap(error))
 }
@@ -249,16 +320,18 @@ fn pascal_case(kebab: &str) -> String {
         .collect()
 }
 
-fn execute(command: Commands) -> Result<Value> {
+fn execute(command: Commands, debug: bool) -> Result<Value> {
     match command {
         Commands::Pdf(PdfCommands::DescribePdf(args)) => {
-            to_value(&inspect_pdf(&args.pdf_file, args.page_geometry)?)
+            let include_geometry = args.page_geometry && !args.no_page_geometry;
+            to_value(&inspect_pdf(&args.pdf_file, include_geometry)?)
         }
         Commands::Pdf(PdfCommands::RenderPages(args)) => to_value(&render_pdf(
             &args.pdf_file,
             &args.output_dir,
             &args.prefix,
             args.dpi,
+            debug,
         )?),
         Commands::Manifest(ManifestCommands::ApplyManifest(args)) => {
             to_value(&apply_manifest(&load_manifest(&args.manifest_file)?)?)
@@ -274,21 +347,32 @@ fn to_value<T: Serialize>(value: &T) -> Result<Value> {
 }
 
 fn print_json(value: &Value) -> Result<()> {
-    println!(
-        "{}",
-        serde_json::to_string_pretty(value).map_err(Error::other)?
-    );
-    Ok(())
+    let mut rendered = serde_json::to_string_pretty(value).map_err(Error::other)?;
+    rendered.push('\n');
+    write_stdout(&rendered)
 }
 
 fn is_scalar(value: &Value) -> bool {
     !matches!(value, Value::Array(_) | Value::Object(_))
 }
 
+fn escape_control_chars(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '\t' => escaped.push_str("\\t"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
 fn scalar_text(value: &Value) -> String {
     match value {
         Value::Null => "None".to_string(),
-        Value::String(text) => text.clone(),
+        Value::String(text) => escape_control_chars(text),
         other => other.to_string(),
     }
 }
@@ -381,7 +465,11 @@ fn table_section(value: &Value, title: &str, output: &mut String) {
             for item in items {
                 if let Value::Object(map) = item {
                     for (key, value) in map.iter().filter(|(_, value)| !is_scalar(value)) {
-                        table_section(value, key, output);
+                        let section_title = match map.get("Page").and_then(Value::as_u64) {
+                            Some(page) => format!("{key} (Page {page})"),
+                            None => key.clone(),
+                        };
+                        table_section(value, &section_title, output);
                     }
                 }
             }

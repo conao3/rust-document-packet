@@ -32,6 +32,7 @@ pub(crate) fn render_pdf(
     output_dir: &Path,
     prefix: &str,
     dpi: u32,
+    debug: bool,
 ) -> Result<RenderReport> {
     let inspection = inspect_pdf(pdf, false)?;
     let input = fs::canonicalize(pdf)
@@ -59,16 +60,31 @@ pub(crate) fn render_pdf(
     };
     let staging = tempfile::tempdir_in(&output_root)
         .map_err(|error| Error::other(format!("{}: {error}", output_dir.display())))?;
-    let status = Command::new("pdftoppm")
+    let output = Command::new("pdftoppm")
         .arg("-png")
         .arg("-r")
         .arg(dpi.to_string())
         .arg(&input)
         .arg(staging.path().join("page"))
-        .status()
+        .output()
         .map_err(|error| Error::other(format!("failed to run pdftoppm: {error}")))?;
-    if !status.success() {
-        return Err(Error::target(format!("pdftoppm exited with {status}")));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if debug && !stderr.trim().is_empty() {
+        eprintln!("debug: pdftoppm stderr: {}", stderr.trim());
+    }
+    if !output.status.success() {
+        let summary = summarize_stderr(&stderr);
+        return if summary.is_empty() {
+            Err(Error::target(format!(
+                "pdftoppm exited with {}",
+                output.status
+            )))
+        } else {
+            Err(Error::target(format!(
+                "pdftoppm exited with {}: {summary}",
+                output.status
+            )))
+        };
     }
     let mut rendered = Vec::new();
     for entry in fs::read_dir(staging.path()).map_err(Error::other)? {
@@ -132,6 +148,20 @@ pub(crate) fn render_pdf(
 pub(crate) fn format_page_filename(prefix: &str, page: u32, page_count: usize) -> String {
     let width = page_count.to_string().len().max(3);
     format!("{prefix}-{page:0width$}.png")
+}
+
+fn summarize_stderr(stderr: &str) -> String {
+    let lines = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>();
+    let start = lines.len().saturating_sub(3);
+    let mut summary = lines[start..].join("; ");
+    if summary.chars().count() > 512 {
+        summary = summary.chars().take(512).collect::<String>() + "...";
+    }
+    summary
 }
 
 pub(crate) fn rendered_page_number(name: &str, prefix: &str) -> Option<u32> {
