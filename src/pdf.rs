@@ -268,3 +268,76 @@ pub(crate) fn resolve_object<'a>(
     }
     Ok(object)
 }
+
+#[cfg(test)]
+mod tests {
+    use lopdf::{Dictionary, Stream, dictionary};
+
+    use super::*;
+
+    fn next_u64(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    #[test]
+    fn property_display_area_is_invariant_under_rotation_and_scaled_by_user_unit() {
+        let mut seed = 0x517c_c1b7_2722_0a95_u64;
+        for _ in 0..256 {
+            let x0 = ((next_u64(&mut seed) % 20_000) as f64 - 10_000.0) / 10.0;
+            let y0 = ((next_u64(&mut seed) % 20_000) as f64 - 10_000.0) / 10.0;
+            let dx = ((next_u64(&mut seed) % 10_000) + 1) as f64 / 10.0;
+            let dy = ((next_u64(&mut seed) % 10_000) + 1) as f64 / 10.0;
+            let x1 = if next_u64(&mut seed) & 1 == 0 {
+                x0 + dx
+            } else {
+                x0 - dx
+            };
+            let y1 = if next_u64(&mut seed) & 1 == 0 {
+                y0 + dy
+            } else {
+                y0 - dy
+            };
+            let rotation = ((next_u64(&mut seed) % 17) as i64 - 8) * 90;
+            let user_unit = ((next_u64(&mut seed) % 500) + 1) as f64 / 50.0;
+
+            let mut document = Document::with_version("1.5");
+            let pages_id = document.new_object_id();
+            let page_id = document.new_object_id();
+            let content_id = document.add_object(Stream::new(Dictionary::new(), Vec::new()));
+            document.objects.insert(
+                page_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Page",
+                    "Parent" => pages_id,
+                    "MediaBox" => vec![Object::Real(x0), Object::Real(y0), Object::Real(x1), Object::Real(y1)],
+                    "Rotate" => rotation,
+                    "UserUnit" => Object::Real(user_unit),
+                    "Resources" => Dictionary::new(),
+                    "Contents" => content_id,
+                }),
+            );
+            document.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages",
+                    "Kids" => vec![page_id.into()],
+                    "Count" => 1,
+                }),
+            );
+            let page = inspect_page(&document, 1, page_id).unwrap();
+            let geometry = page.geometry.unwrap();
+            let expected_area = dx * dy * user_unit * user_unit;
+            let actual_area = geometry.display_width_points * geometry.display_height_points;
+            let relative_error = (actual_area - expected_area).abs() / expected_area;
+            assert!(
+                relative_error < 1e-9,
+                "expected {expected_area}, got {actual_area} (rel err {relative_error})"
+            );
+        }
+    }
+}

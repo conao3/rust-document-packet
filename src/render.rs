@@ -174,3 +174,43 @@ pub(crate) fn rendered_page_number(name: &str, prefix: &str) -> Option<u32> {
     }
     digits.parse().ok()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn next_u64(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    #[test]
+    fn formats_four_or_more_digits_when_page_count_reaches_1000() {
+        assert_eq!(format_page_filename("page", 1, 999), "page-001.png");
+        assert_eq!(format_page_filename("page", 999, 999), "page-999.png");
+        assert_eq!(format_page_filename("page", 1, 1000), "page-0001.png");
+        assert_eq!(format_page_filename("page", 1000, 1000), "page-1000.png");
+        assert_eq!(format_page_filename("page", 7, 12_345), "page-00007.png");
+    }
+
+    #[test]
+    fn property_rendered_page_number_round_trips_for_valid_prefixes() {
+        const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        for _ in 0..512 {
+            let len = (next_u64(&mut seed) % 20 + 1) as usize;
+            let prefix = (0..len)
+                .map(|_| ALPHABET[(next_u64(&mut seed) as usize) % ALPHABET.len()] as char)
+                .collect::<String>();
+            let page = (next_u64(&mut seed) % 25_000 + 1) as u32;
+            let extra = (next_u64(&mut seed) % 25_000) as usize;
+            let total = page as usize + extra;
+            let filename = format_page_filename(&prefix, page, total);
+            assert_eq!(rendered_page_number(&filename, &prefix), Some(page));
+        }
+    }
+}

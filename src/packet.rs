@@ -1269,4 +1269,51 @@ mod tests {
             String::from_utf8_lossy(&stream_data(&contents[4])).contains("document-packet:op-2")
         );
     }
+
+    #[test]
+    fn property_overlay_text_content_round_trips_through_pdf_parser() {
+        let mut seed = 0x243f_6a88_85a3_08d3_u64;
+        let mut next_u64 = || {
+            let mut x = seed;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            seed = x;
+            x
+        };
+
+        for index in 1..=256 {
+            let len = (next_u64() % 80 + 1) as usize;
+            let text = (0..len)
+                .map(|_| (b' ' + (next_u64() % 95) as u8) as char)
+                .collect::<String>();
+            let x = ((next_u64() % 200_000) as f64 - 100_000.0) / 100.0;
+            let y = ((next_u64() % 200_000) as f64 - 100_000.0) / 100.0;
+            let size = ((next_u64() % 7200) + 1) as f64 / 100.0;
+            let operation = Operation::Text {
+                page: 1,
+                text: text.clone(),
+                x,
+                y,
+                size,
+            };
+            let overlay = Overlay {
+                number: index,
+                operation: &operation,
+                resource: "DPFont".to_string(),
+            };
+            let bytes = overlay.content();
+            let decoded = lopdf::content::Content::decode(&bytes).unwrap();
+            assert_eq!(decoded.operations.len(), 5);
+            assert_eq!(decoded.operations[0].operator, "BT");
+            assert_eq!(decoded.operations[1].operator, "Tf");
+            assert_eq!(decoded.operations[2].operator, "Td");
+            assert_eq!(decoded.operations[3].operator, "Tj");
+            assert_eq!(decoded.operations[4].operator, "ET");
+            assert_eq!(
+                decoded.operations[3].operands[0].as_str().unwrap(),
+                text.as_bytes()
+            );
+        }
+    }
 }

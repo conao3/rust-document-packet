@@ -177,12 +177,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejects_source_output_alias_and_non_ascii_text() {
+    fn rejects_source_output_alias() {
         let directory = tempfile::tempdir().unwrap();
         let manifest_path = directory.path().join("manifest.json");
         fs::write(
             &manifest_path,
-            r#"{"schema":1,"source":"same.pdf","output":"same.pdf","operations":[{"type":"text","page":1,"text":"署名","x":1,"y":1}]}"#,
+            r#"{"schema":1,"source":"same.pdf","output":"same.pdf","operations":[{"type":"text","page":1,"text":"Approved","x":1,"y":1}]}"#,
         )
         .unwrap();
         assert!(
@@ -191,5 +191,53 @@ mod tests {
                 .to_string()
                 .contains("source and output")
         );
+    }
+
+    #[test]
+    fn rejects_non_ascii_text() {
+        let directory = tempfile::tempdir().unwrap();
+        let manifest_path = directory.path().join("manifest.json");
+        fs::write(
+            &manifest_path,
+            r#"{"schema":1,"source":"in.pdf","output":"out.pdf","operations":[{"type":"text","page":1,"text":"署名","x":1,"y":1}]}"#,
+        )
+        .unwrap();
+        assert!(
+            load_manifest(&manifest_path)
+                .unwrap_err()
+                .to_string()
+                .contains("nonempty printable ASCII")
+        );
+    }
+
+    #[test]
+    fn rejects_oversized_manifest_and_extreme_coordinates() {
+        let directory = tempfile::tempdir().unwrap();
+        let huge_path = directory.path().join("huge.json");
+        let file = fs::File::create(&huge_path).unwrap();
+        file.set_len(MAX_MANIFEST_BYTES + 1).unwrap();
+        assert!(
+            load_manifest(&huge_path)
+                .unwrap_err()
+                .to_string()
+                .contains("exceeds maximum size")
+        );
+
+        for body in [
+            r#"{"schema":1,"source":"in.pdf","output":"out.pdf","operations":[{"type":"text","page":1,"text":"ok","x":1e300,"y":1}]}"#,
+            r#"{"schema":1,"source":"in.pdf","output":"out.pdf","operations":[{"type":"text","page":1,"text":"ok","x":1,"y":-1000001}]}"#,
+            r#"{"schema":1,"source":"in.pdf","output":"out.pdf","operations":[{"type":"image","page":1,"path":"a.png","x":1,"y":1,"width":1000001,"height":10}]}"#,
+            r#"{"schema":1,"source":"in.pdf","output":"out.pdf","operations":[{"type":"text","page":1,"text":"ok","x":1,"y":1,"size":0.00004}]}"#,
+        ] {
+            let path = directory.path().join("bad.json");
+            fs::write(&path, body).unwrap();
+            assert!(
+                load_manifest(&path)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("invalid page, coordinates, size, or dimensions"),
+                "{body}"
+            );
+        }
     }
 }

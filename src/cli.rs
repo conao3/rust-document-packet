@@ -535,3 +535,67 @@ fn render_box(title: &str, headers: Option<&[String]>, rows: &[Vec<String>], out
     }
     output.push_str(&border('+'));
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn rewrite_help_handles_flags_value_options_and_double_dash() {
+        let mut args = vec![
+            "document-packet".to_string(),
+            "--debug".to_string(),
+            "help".to_string(),
+        ];
+        rewrite_help(&mut args);
+        assert_eq!(args[2], "--help");
+
+        let mut value_arg = vec![
+            "document-packet".to_string(),
+            "pdf".to_string(),
+            "render-pages".to_string(),
+            "--prefix".to_string(),
+            "help".to_string(),
+        ];
+        rewrite_help(&mut value_arg);
+        assert_eq!(value_arg[4], "help");
+
+        let mut separator_arg = vec![
+            "document-packet".to_string(),
+            "--".to_string(),
+            "help".to_string(),
+        ];
+        rewrite_help(&mut separator_arg);
+        assert_eq!(separator_arg[2], "help");
+    }
+
+    #[test]
+    fn text_and_table_escape_control_characters_and_label_page_sections() {
+        let value = json!({
+            "PdfFile": "dir/a\tb\nc\r.pdf",
+            "PageCount": 2,
+            "Pages": [
+                {
+                    "Page": 1,
+                    "WidthPoints": 612.0,
+                    "Geometry": {"UserUnit": 1.0}
+                },
+                {
+                    "Page": 2,
+                    "WidthPoints": 595.0,
+                    "Geometry": {"UserUnit": 2.0}
+                }
+            ]
+        });
+        let mut lines = Vec::new();
+        text_lines(&value, None, &mut lines);
+        assert_eq!(lines[0], r"dir/a\tb\nc\r.pdf	2");
+
+        let rendered = table(&value, "DescribePdf");
+        assert!(rendered.contains("Geometry (Page 1)"), "{rendered}");
+        assert!(rendered.contains("Geometry (Page 2)"), "{rendered}");
+        assert!(rendered.contains(r"dir/a\tb\nc\r.pdf"), "{rendered}");
+    }
+}
