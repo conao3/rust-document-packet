@@ -6,92 +6,92 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use image::GenericImageView;
-use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
+use image::metadata::Orientation;
+use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 
 use crate::{
+    content::{StateBalance, state_balance},
     error::{Error, Result},
-    manifest::{Manifest, Operation, ResolvedManifest, resolve_path},
-    pdf::{Pdf, PdfInspection, inherited_optional, resolve_object},
+    font::{Font, TrueTypeSubset},
+    geometry::{Frame, matrix_operands, number},
+    manifest::{Operation, ValidatedManifest, is_drawable_extent},
+    pdf::{PageInspection, Pdf, PdfInspection, inherited_optional, resolve_object},
+    picture::Picture,
+    sha256::Sha256Hex,
 };
 
-const MAX_IMAGE_DIMENSION: u32 = 16_384;
-const MAX_IMAGE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_RESOURCE_DEPTH: usize = 64;
+const MAX_DECODED_STREAM_BYTES: usize = 256 * 1024 * 1024;
+/// Height of Helvetica capitals for a font size of one.
+const TEXT_HEIGHT: f64 = 0.718;
 
+/// The verified state of a packet.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "PascalCase")]
-pub(crate) struct PacketReport {
-    pub(crate) source_file: PathBuf,
-    pub(crate) source_sha256: String,
-    pub(crate) output_file: PathBuf,
-    pub(crate) output_sha256: String,
-    pub(crate) output_bytes: u64,
-    pub(crate) page_count: usize,
-    pub(crate) operation_count: usize,
+pub struct PacketReport {
+    pub source_file: PathBuf,
+    pub source_sha256: Sha256Hex,
+    pub output_file: PathBuf,
+    pub output_sha256: Sha256Hex,
+    pub output_bytes: u64,
+    pub page_count: usize,
+    pub operation_count: usize,
+    /// Whether the manifest pins the source digest.
+    pub source_sha_pinned: bool,
+    /// Whether the manifest pins the output digest.
+    pub output_sha_pinned: bool,
+    /// Suspicious but accepted conditions.
+    pub warnings: Vec<String>,
 }
 
-pub(crate) struct Overlay<'a> {
-    pub(crate) number: usize,
-    pub(crate) operation: &'a Operation,
-    pub(crate) resource: String,
+/// An object that overlays draw with, shared by all overlays that name its index.
+enum Asset {
+    Picture(Picture),
+    Font(Font),
 }
 
-impl Overlay<'_> {
-    pub(crate) fn content(&self) -> Vec<u8> {
-        let marker = format!("% document-packet:op-{}\n", self.number);
-        let resource = &self.resource;
-        let body = match self.operation {
-            Operation::Image {
-                x,
-                y,
-                width,
-                height,
-                ..
-            } => format!("q\n{width:.4} 0 0 {height:.4} {x:.4} {y:.4} cm\n/{resource} Do\nQ\n"),
-            Operation::Text {
-                text, x, y, size, ..
-            } => format!(
-                "BT\n/{resource} {size:.4} Tf\n{x:.4} {y:.4} Td\n({}) Tj\nET\n",
-                escape_pdf_text(text)
-            ),
-        };
-        (marker + &body).into_bytes()
+impl Asset {
+    fn install(&self, document: &mut Document) -> Result<ObjectId> {
+        match self {
+            Self::Picture(picture) => picture.install(document),
+            Self::Font(font) => font.install(document),
+        }
     }
 
-    pub(crate) fn image_path(&self, resolved: &ResolvedManifest) -> Option<PathBuf> {
-        let Operation::Image { path, .. } = self.operation else {
-            return None;
-        };
-        Some(resolve_path(
-            resolved.manifest_file.parent().unwrap_or(Path::new(".")),
-            path,
-        ))
+    fn category(&self) -> &'static str {
+        match self {
+            Self::Picture(_) => "XObject",
+            Self::Font(_) => "Font",
+        }
     }
 }
 
-struct HashWriter(Sha256);
-
-impl Write for HashWriter {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        self.0.update(buffer);
-        Ok(buffer.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
+struct Overlay {
+    number: usize,
+    asset: usize,
+    resource: String,
+    content: Vec<u8>,
 }
 
-fn sha256(path: &Path) -> Result<String> {
-    let mut file = fs::File::open(path)
-        .map_err(|error| Error::target(format!("{}: {error}", path.display())))?;
-    let mut writer = HashWriter(Sha256::new());
-    io::copy(&mut file, &mut writer)
-        .map_err(|error| Error::target(format!("{}: {error}", path.display())))?;
-    Ok(hex::encode(writer.0.finalize()))
+struct PagePlan {
+    overlays: Vec<Overlay>,
+    /// Streams around the original content that isolate its graphics state.
+    open: Vec<u8>,
+    close: Vec<u8>,
+}
+
+#[derive(Default)]
+struct Plan {
+    pages: BTreeMap<u32, PagePlan>,
+    assets: Vec<Asset>,
+    warnings: Vec<String>,
+}
+
+fn sha256(path: &Path) -> Result<Sha256Hex> {
+    fs::read(path)
+        .map(|bytes| Sha256Hex::digest(&bytes))
+        .map_err(|error| Error::target(format!("{}: {error}", path.display())))
 }
 
 fn cloned_page_resources(document: &Document, page: ObjectId) -> Result<Dictionary> {
@@ -178,129 +178,161 @@ fn unused_name(dictionary: &Dictionary, stem: &str) -> String {
         .expect("resource names are finite")
 }
 
-pub(crate) struct EncodedImage {
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) rgb: Vec<u8>,
-    pub(crate) alpha: Option<Vec<u8>>,
+fn operation_page(operation: &Operation) -> u32 {
+    match operation {
+        Operation::Image { page, .. } | Operation::Text { page, .. } => *page,
+    }
 }
 
-pub(crate) fn decode_overlay_image(image_path: &Path) -> Result<EncodedImage> {
-    let mut reader = image::ImageReader::open(image_path)
-        .and_then(image::ImageReader::with_guessed_format)
-        .map_err(|error| Error::target(format!("{}: {error}", image_path.display())))?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
-    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
-    limits.max_alloc = Some(MAX_IMAGE_ALLOC_BYTES);
-    reader.limits(limits);
-    let image = reader
-        .decode()
-        .map_err(|error| Error::target(format!("{}: {error}", image_path.display())))?;
-    let (width, height) = image.dimensions();
-    let (rgb, alpha) = if image.color().has_alpha() {
-        let rgba = image.to_rgba8();
-        let pixels = rgba.len() / 4;
-        let mut rgb = Vec::with_capacity(pixels * 3);
-        let mut alpha = Vec::with_capacity(pixels);
-        let mut has_alpha = false;
-        for pixel in rgba.pixels() {
-            rgb.extend_from_slice(&pixel.0[..3]);
-            alpha.push(pixel.0[3]);
-            has_alpha |= pixel.0[3] != 255;
+fn legacy_content(number: usize, resource: &str, operation: &Operation, font: &Font) -> String {
+    match operation {
+        Operation::Image {
+            x,
+            y,
+            width,
+            height,
+            ..
+        } => format!(
+            "% document-packet:op-{number}\nq\n{width:.4} 0 0 {height:.4} {x:.4} {y:.4} cm\n/{resource} Do\nQ\n"
+        ),
+        Operation::Text {
+            text, x, y, size, ..
+        } => format!(
+            "% document-packet:op-{number}\nBT\n/{resource} {size:.4} Tf\n{x:.4} {y:.4} Td\n{} Tj\nET\n",
+            font.show_operand(text)
+        ),
+    }
+}
+
+fn picture_content(number: usize, resource: &str, matrix: [f64; 6]) -> String {
+    format!(
+        "% document-packet:op-{number}\nq\n{} cm\n/{resource} Do\nQ\n",
+        matrix_operands(matrix)
+    )
+}
+
+fn text_content(
+    operation: usize,
+    resource: &str,
+    matrix: [f64; 6],
+    size: f64,
+    shown: &str,
+) -> String {
+    format!(
+        "% document-packet:op-{operation}\nq\n0 g\nBT\n/{resource} {} Tf\n{} Tm\n{shown} Tj\nET\nQ\n",
+        number(size),
+        matrix_operands(matrix)
+    )
+}
+
+/// Returns the balance of graphics state operators over all content streams of a page.
+fn page_state_balance(document: &Document, page: ObjectId) -> Result<StateBalance> {
+    let mut content = Vec::new();
+    for object in page_contents(document, page)? {
+        let stream = resolve_object(document, &object)?
+            .as_stream()
+            .map_err(Error::target)?;
+        let decoded = stream
+            .decompressed_content_with_limit(MAX_DECODED_STREAM_BYTES)
+            .map_err(|error| Error::target(format!("cannot decode page Contents: {error}")))?;
+        content.extend_from_slice(&decoded);
+        content.push(b'\n');
+    }
+    Ok(state_balance(&content))
+}
+
+/// Loads overlay assets once per plan.
+struct AssetLoader<'a> {
+    manifest: &'a ValidatedManifest,
+    assets: Vec<Asset>,
+    pictures: BTreeMap<PathBuf, (usize, Orientation)>,
+    fonts: BTreeMap<Option<PathBuf>, usize>,
+}
+
+impl AssetLoader<'_> {
+    fn is_legacy(&self) -> bool {
+        self.manifest.manifest().schema == 1
+    }
+
+    fn add(&mut self, asset: Asset) -> usize {
+        self.assets.push(asset);
+        self.assets.len() - 1
+    }
+
+    fn picture(&mut self, path: &Path) -> Result<(usize, Orientation)> {
+        let path = self.manifest.resolve(path);
+        if self.is_legacy() {
+            let picture = Picture::load_rgb(&path)?;
+            return Ok((self.add(Asset::Picture(picture)), Orientation::NoTransforms));
         }
-        (rgb, has_alpha.then_some(alpha))
-    } else {
-        (image.into_rgb8().into_raw(), None)
-    };
-    Ok(EncodedImage {
-        width,
-        height,
-        rgb,
-        alpha,
-    })
-}
+        if let Some(&loaded) = self.pictures.get(&path) {
+            return Ok(loaded);
+        }
+        let (picture, orientation) = Picture::load(&path)?;
+        let index = self
+            .assets
+            .iter()
+            .position(|asset| matches!(asset, Asset::Picture(loaded) if *loaded == picture))
+            .unwrap_or_else(|| self.add(Asset::Picture(picture)));
+        self.pictures.insert(path, (index, orientation));
+        Ok((index, orientation))
+    }
 
-fn decode_overlay_images(
-    resolved: &ResolvedManifest,
-    plan: &BTreeMap<u32, Vec<Overlay<'_>>>,
-) -> Result<BTreeMap<usize, EncodedImage>> {
-    let mut encoded = BTreeMap::new();
-    for (&page, overlays) in plan {
-        for overlay in overlays {
-            if let Some(image_path) = overlay.image_path(resolved) {
-                let image = decode_overlay_image(&image_path).map_err(|error| {
-                    Error::target(format!(
-                        "page {page}: operation {}: {error}",
-                        overlay.number
-                    ))
-                })?;
-                encoded.insert(overlay.number, image);
+    fn font(&mut self, path: Option<&Path>) -> Result<usize> {
+        let path = path.map(|path| self.manifest.resolve(path));
+        if let Some(&index) = self.fonts.get(&path) {
+            return Ok(index);
+        }
+        let font = match &path {
+            None if self.is_legacy() => Font::Helvetica,
+            None => Font::HelveticaWinAnsi,
+            Some(path) => {
+                let characters = self
+                    .manifest
+                    .manifest()
+                    .operations
+                    .iter()
+                    .filter_map(|operation| match operation {
+                        Operation::Text {
+                            text,
+                            font: Some(font),
+                            ..
+                        } if self.manifest.resolve(font) == *path => Some(text.chars()),
+                        _ => None,
+                    })
+                    .flatten()
+                    .collect();
+                Font::TrueType(TrueTypeSubset::load(path, &characters)?)
             }
+        };
+        let index = self.add(Asset::Font(font));
+        self.fonts.insert(path, index);
+        Ok(index)
+    }
+
+    fn loaded_font(&self, index: usize) -> &Font {
+        match &self.assets[index] {
+            Asset::Font(font) => font,
+            Asset::Picture(_) => unreachable!("font indexes name fonts"),
         }
     }
-    Ok(encoded)
 }
 
-pub(crate) fn install_image(document: &mut Document, encoded: &EncodedImage) -> Result<ObjectId> {
-    let smask = if let Some(alpha) = &encoded.alpha {
-        let mut stream = Stream::new(
-            dictionary! {
-                "Type" => "XObject",
-                "Subtype" => "Image",
-                "Width" => encoded.width as i64,
-                "Height" => encoded.height as i64,
-                "ColorSpace" => "DeviceGray",
-                "BitsPerComponent" => 8,
-            },
-            alpha.clone(),
-        );
-        stream.compress().map_err(Error::target)?;
-        Some(document.add_object(stream))
-    } else {
-        None
-    };
-
-    let mut image_dictionary = dictionary! {
-        "Type" => "XObject",
-        "Subtype" => "Image",
-        "Width" => encoded.width as i64,
-        "Height" => encoded.height as i64,
-        "ColorSpace" => "DeviceRGB",
-        "BitsPerComponent" => 8,
-    };
-    if let Some(smask) = smask {
-        image_dictionary.set("SMask", Object::Reference(smask));
+fn build_plan(manifest: &ValidatedManifest, source: &Pdf) -> Result<Plan> {
+    let mut plan = Plan::default();
+    if source.is_signed() {
+        if !manifest.manifest().allow_invalidating_signatures {
+            return Err(Error::target(
+                "source PDF is digitally signed and the output would invalidate its signatures; set allow_invalidating_signatures to true to accept this",
+            ));
+        }
+        plan.warnings
+            .push("digital signatures of the source are invalid in the output".to_string());
     }
-    let mut stream = Stream::new(image_dictionary, encoded.rgb.clone());
-    stream.compress().map_err(Error::target)?;
-    Ok(document.add_object(stream))
-}
-
-pub(crate) fn install_helvetica(document: &mut Document) -> ObjectId {
-    document.add_object(dictionary! {
-        "Type" => "Font",
-        "Subtype" => "Type1",
-        "BaseFont" => "Helvetica",
-    })
-}
-
-fn escape_pdf_text(text: &str) -> String {
-    text.replace('\\', "\\\\")
-        .replace('(', "\\(")
-        .replace(')', "\\)")
-}
-
-pub(crate) fn overlay_plan<'a>(
-    manifest: &'a Manifest,
-    source: &Pdf,
-) -> Result<BTreeMap<u32, Vec<Overlay<'a>>>> {
     let mut pages = BTreeMap::<_, Vec<_>>::new();
-    for (index, operation) in manifest.operations.iter().enumerate() {
+    for (index, operation) in manifest.manifest().operations.iter().enumerate() {
         let number = index + 1;
-        let page = match operation {
-            Operation::Image { page, .. } | Operation::Text { page, .. } => *page,
-        };
+        let page = operation_page(operation);
         if !source.page_ids.contains_key(&page) {
             return Err(Error::target(format!(
                 "operation {number}: page {page} does not exist"
@@ -308,62 +340,180 @@ pub(crate) fn overlay_plan<'a>(
         }
         pages.entry(page).or_default().push((number, operation));
     }
-
-    pages
-        .into_iter()
-        .map(|(page, operations)| {
-            let resources = cloned_page_resources(&source.document, source.page_ids[&page])?;
-            let font = operations
-                .iter()
-                .any(|(_, operation)| matches!(operation, Operation::Text { .. }))
-                .then(|| {
-                    nested_dictionary(&source.document, &resources, b"Font")
-                        .map(|fonts| unused_name(&fonts, "DPFont"))
-                })
-                .transpose()?;
-            let images = operations
-                .iter()
-                .any(|(_, operation)| matches!(operation, Operation::Image { .. }))
-                .then(|| nested_dictionary(&source.document, &resources, b"XObject"))
-                .transpose()?;
-            let overlays = operations
-                .into_iter()
-                .map(|(number, operation)| {
-                    let resource = match operation {
-                        Operation::Image { .. } => unused_name(
-                            images.as_ref().expect("image resources"),
-                            &format!("DPImg{number}"),
-                        ),
-                        Operation::Text { .. } => font.clone().expect("font resources"),
-                    };
-                    Overlay {
-                        number,
-                        operation,
-                        resource,
-                    }
-                })
-                .collect();
-            Ok((page, overlays))
-        })
-        .collect()
+    let mut loader = AssetLoader {
+        manifest,
+        assets: Vec::new(),
+        pictures: BTreeMap::new(),
+        fonts: BTreeMap::new(),
+    };
+    for (page, operations) in pages {
+        if loader.is_legacy() {
+            // Schema 1 embeds one font object per page.
+            loader.fonts.clear();
+        }
+        let inspection = &source.inspection.pages[page as usize - 1];
+        let page_plan = plan_page(
+            &source.document,
+            source.page_ids[&page],
+            inspection,
+            &operations,
+            &mut loader,
+            &mut plan.warnings,
+        )
+        .map_err(|error| Error::target(format!("page {page}: {error}")))?;
+        plan.pages.insert(page, page_plan);
+    }
+    plan.assets = loader.assets;
+    Ok(plan)
 }
 
-pub(crate) fn check_source(resolved: &ResolvedManifest, source: &Pdf) -> Result<()> {
-    if let Some(expected) = &resolved.manifest.expected_source_sha256 {
-        if !source.inspection.sha256.eq_ignore_ascii_case(expected) {
-            return Err(Error::target(format!(
-                "source sha256 mismatch: expected {expected}, got {}",
-                source.inspection.sha256
-            )));
-        }
+fn plan_page(
+    document: &Document,
+    page_id: ObjectId,
+    page: &PageInspection,
+    operations: &[(usize, &Operation)],
+    loader: &mut AssetLoader<'_>,
+    warnings: &mut Vec<String>,
+) -> Result<PagePlan> {
+    let legacy = loader.is_legacy();
+    let balance = match page_state_balance(document, page_id) {
+        Ok(balance) => balance,
+        // Schema 1 does not depend on the balance.
+        Err(_) if legacy => StateBalance::default(),
+        Err(error) => return Err(error),
+    };
+    if !balance.is_balanced() {
+        let consequence = if legacy {
+            "overlays may be misplaced (schema 2 compensates)"
+        } else {
+            "the output compensates"
+        };
+        warnings.push(format!(
+            "page {}: original content has {} unmatched q and {} unmatched Q operators; {consequence}",
+            page.page, balance.unmatched_saves, balance.unmatched_restores
+        ));
     }
-    if let Some(expected) = resolved.manifest.expected_page_count {
-        if source.inspection.page_count != expected {
-            return Err(Error::target(format!(
-                "source page count mismatch: expected {expected}, got {}",
-                source.inspection.page_count
-            )));
+    let (open, close) = if legacy {
+        (b"q\n".to_vec(), b"\nQ\n".to_vec())
+    } else {
+        let saves = balance.unmatched_restores + 1;
+        let restores = balance.unmatched_saves + 1;
+        (
+            "q\n".repeat(saves).into_bytes(),
+            format!("\n{}", "Q\n".repeat(restores)).into_bytes(),
+        )
+    };
+
+    let resources = cloned_page_resources(document, page_id)?;
+    let mut fonts = nested_dictionary(document, &resources, b"Font")?;
+    let images = nested_dictionary(document, &resources, b"XObject")?;
+    let mut font_names = BTreeMap::new();
+    let frame = Frame::new(
+        loader
+            .manifest
+            .manifest()
+            .coordinate_space
+            .unwrap_or_default(),
+        page,
+    );
+    let mut overlays = Vec::with_capacity(operations.len());
+    for &(number, operation) in operations {
+        let fail = |error| Error::target(format!("operation {number}: {error}"));
+        let too_small = || Error::target(format!("operation {number}: too small to draw"));
+        let (asset, resource, content, bounds) = match operation {
+            Operation::Image {
+                path,
+                x,
+                y,
+                width,
+                height,
+                ..
+            } => {
+                let (asset, orientation) = loader.picture(path).map_err(fail)?;
+                let resource = unused_name(&images, &format!("DPImg{number}"));
+                if ![*width, *height]
+                    .iter()
+                    .all(|extent| is_drawable_extent(extent * frame.scale))
+                {
+                    return Err(too_small());
+                }
+                let bounds = [*x, *y, *width, *height];
+                let content = if legacy {
+                    legacy_content(number, &resource, operation, &Font::Helvetica)
+                } else {
+                    picture_content(number, &resource, frame.image_matrix(bounds, orientation))
+                };
+                (asset, resource, content, bounds)
+            }
+            Operation::Text {
+                text,
+                x,
+                y,
+                size,
+                font,
+                ..
+            } => {
+                let asset = loader.font(font.as_deref()).map_err(fail)?;
+                let resource = font_names
+                    .entry(asset)
+                    .or_insert_with(|| {
+                        let name = unused_name(&fonts, "DPFont");
+                        fonts.set(name.as_bytes(), Object::Null);
+                        name
+                    })
+                    .clone();
+                if !is_drawable_extent(size * frame.scale) {
+                    return Err(too_small());
+                }
+                let font = loader.loaded_font(asset);
+                let bounds = [*x, *y, font.advance(text) * size, TEXT_HEIGHT * size];
+                let content = if legacy {
+                    legacy_content(number, &resource, operation, font)
+                } else {
+                    text_content(
+                        number,
+                        &resource,
+                        frame.text_matrix([*x, *y]),
+                        size * frame.scale,
+                        &font.show_operand(text),
+                    )
+                };
+                (asset, resource, content, bounds)
+            }
+        };
+        if let Some(problem) = frame.visibility_problem(bounds, page) {
+            warnings.push(format!("page {}: operation {number} {problem}", page.page));
         }
+        overlays.push(Overlay {
+            number,
+            asset,
+            resource,
+            content: content.into_bytes(),
+        });
+    }
+    Ok(PagePlan {
+        overlays,
+        open,
+        close,
+    })
+}
+
+fn check_source(manifest: &ValidatedManifest, source: &Pdf) -> Result<()> {
+    if let Some(expected) = manifest.expected_source_sha256()
+        && source.inspection.sha256 != *expected
+    {
+        return Err(Error::target(format!(
+            "source sha256 mismatch: expected {expected}, got {}",
+            source.inspection.sha256
+        )));
+    }
+    if let Some(expected) = manifest.manifest().expected_page_count
+        && source.inspection.page_count != expected
+    {
+        return Err(Error::target(format!(
+            "source page count mismatch: expected {expected}, got {}",
+            source.inspection.page_count
+        )));
     }
     Ok(())
 }
@@ -389,10 +539,9 @@ fn normalize_target_path(path: &Path) -> Result<PathBuf> {
                 normalized.push(segment);
                 if fs::symlink_metadata(&normalized)
                     .is_ok_and(|metadata| metadata.file_type().is_symlink())
+                    && let Ok(canonical) = fs::canonicalize(&normalized)
                 {
-                    if let Ok(canonical) = fs::canonicalize(&normalized) {
-                        normalized = canonical;
-                    }
+                    normalized = canonical;
                 }
             }
         }
@@ -427,28 +576,21 @@ fn default_file_permissions(parent: &Path) -> Result<fs::Permissions> {
     )))
 }
 
-pub(crate) fn protect_inputs(
-    resolved: &ResolvedManifest,
-    plan: &BTreeMap<u32, Vec<Overlay<'_>>>,
-) -> Result<()> {
+fn protect_inputs(manifest: &ValidatedManifest) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
 
     let inputs = [
-        (resolved.source.clone(), false),
-        (resolved.manifest_file.clone(), true),
+        (manifest.source().to_path_buf(), false),
+        (manifest.manifest_file().to_path_buf(), true),
     ]
     .into_iter()
-    .chain(
-        plan.values()
-            .flatten()
-            .filter_map(|overlay| overlay.image_path(resolved))
-            .map(|path| (path, false)),
-    )
+    .chain(manifest.overlay_files().map(|path| (path, false)))
     .collect::<Vec<_>>();
+    let output_path = manifest.output();
 
-    let output = match fs::symlink_metadata(&resolved.output) {
+    let output = match fs::symlink_metadata(output_path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
-            if let Ok(target) = fs::canonicalize(&resolved.output) {
+            if let Ok(target) = fs::canonicalize(output_path) {
                 for (input, _) in &inputs {
                     if fs::canonicalize(input).ok().as_ref() == Some(&target) {
                         return Err(Error::target(format!(
@@ -460,36 +602,33 @@ pub(crate) fn protect_inputs(
             }
             return Err(Error::target(format!(
                 "{}: output must not be a symlink",
-                resolved.output.display()
+                output_path.display()
             )));
         }
         Ok(metadata) if metadata.is_file() => Some(metadata),
         Ok(_) => {
             return Err(Error::other(format!(
                 "{}: output must be a regular file",
-                resolved.output.display()
+                output_path.display()
             )));
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => {
-            return Err(Error::other(format!(
-                "{}: {error}",
-                resolved.output.display()
-            )));
+            return Err(Error::other(format!("{}: {error}", output_path.display())));
         }
     };
 
-    let normalized_output = normalize_target_path(&resolved.output)?;
+    let normalized_output = normalize_target_path(output_path)?;
     for (input, allow_missing) in inputs {
         match fs::metadata(&input) {
             Ok(metadata) => {
-                if let Some(output) = &output {
-                    if (output.dev(), output.ino()) == (metadata.dev(), metadata.ino()) {
-                        return Err(Error::target(format!(
-                            "output must not refer to input file {}",
-                            input.display()
-                        )));
-                    }
+                if let Some(output) = &output
+                    && (output.dev(), output.ino()) == (metadata.dev(), metadata.ino())
+                {
+                    return Err(Error::target(format!(
+                        "output must not refer to input file {}",
+                        input.display()
+                    )));
                 }
                 let canonical_input = fs::canonicalize(&input)
                     .map_err(|error| Error::target(format!("{}: {error}", input.display())))?;
@@ -501,13 +640,13 @@ pub(crate) fn protect_inputs(
                 }
             }
             Err(error) if allow_missing && error.kind() == io::ErrorKind::NotFound => {
-                if let Ok(normalized_input) = normalize_target_path(&input) {
-                    if normalized_output == normalized_input {
-                        return Err(Error::target(format!(
-                            "output must not refer to input file {}",
-                            input.display()
-                        )));
-                    }
+                if let Ok(normalized_input) = normalize_target_path(&input)
+                    && normalized_output == normalized_input
+                {
+                    return Err(Error::target(format!(
+                        "output must not refer to input file {}",
+                        input.display()
+                    )));
                 }
             }
             Err(error) => {
@@ -542,7 +681,7 @@ struct StreamSnapshot {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct PageSnapshot {
+struct PageSnapshot {
     contents: Vec<StreamSnapshot>,
     other_resources: BTreeMap<Vec<u8>, CanonicalObject>,
     had_font_dict: bool,
@@ -698,158 +837,168 @@ fn snapshot_pages(pdf: &Pdf) -> Result<BTreeMap<u32, PageSnapshot>> {
         .collect()
 }
 
-fn stream_decoded_bytes(stream: &Stream) -> Result<Vec<u8>> {
-    if stream.dict.has(b"Filter") {
-        stream.decompressed_content().map_err(Error::target)
-    } else {
-        Ok(stream.content.clone())
-    }
-}
-
-fn dict_name<'a>(
-    document: &'a Document,
-    dictionary: &'a Dictionary,
-    key: &[u8],
-) -> Option<&'a [u8]> {
-    dictionary
-        .get(key)
-        .ok()
-        .and_then(|value| resolve_object(document, value).ok())
-        .and_then(|value| value.as_name().ok())
-}
-
-fn dict_i64(document: &Document, dictionary: &Dictionary, key: &[u8]) -> Option<i64> {
-    dictionary
-        .get(key)
-        .ok()
-        .and_then(|value| resolve_object(document, value).ok())
-        .and_then(|value| value.as_i64().ok())
-}
-
-fn has_only_allowed_image_keys(dictionary: &Dictionary, allow_smask: bool) -> bool {
-    dictionary.iter().all(|(key, _)| {
-        matches!(
-            key.as_slice(),
-            b"Type"
-                | b"Subtype"
-                | b"Width"
-                | b"Height"
-                | b"ColorSpace"
-                | b"BitsPerComponent"
-                | b"Filter"
-                | b"Length"
-        ) || (allow_smask && key.as_slice() == b"SMask")
-    })
-}
-
-fn verify_image_xobject(
-    document: &Document,
-    stream: &Stream,
-    encoded: &EncodedImage,
-) -> Result<bool> {
-    let dict = &stream.dict;
-    if !has_only_allowed_image_keys(dict, true)
-        || dict_name(document, dict, b"Type") != Some(b"XObject")
-        || dict_name(document, dict, b"Subtype") != Some(b"Image")
-        || dict_i64(document, dict, b"Width") != Some(encoded.width as i64)
-        || dict_i64(document, dict, b"Height") != Some(encoded.height as i64)
-        || dict_name(document, dict, b"ColorSpace") != Some(b"DeviceRGB")
-        || dict_i64(document, dict, b"BitsPerComponent") != Some(8)
-    {
-        return Ok(false);
-    }
-    if stream_decoded_bytes(stream)? != encoded.rgb {
-        return Ok(false);
-    }
-    match (&encoded.alpha, dict.get(b"SMask")) {
-        (Some(expected_alpha), Ok(smask_ref)) => {
-            let Object::Stream(smask) = resolve_object(document, smask_ref)? else {
-                return Ok(false);
-            };
-            let smask_dict = &smask.dict;
-            if !has_only_allowed_image_keys(smask_dict, false)
-                || dict_name(document, smask_dict, b"Type") != Some(b"XObject")
-                || dict_name(document, smask_dict, b"Subtype") != Some(b"Image")
-                || dict_i64(document, smask_dict, b"Width") != Some(encoded.width as i64)
-                || dict_i64(document, smask_dict, b"Height") != Some(encoded.height as i64)
-                || dict_name(document, smask_dict, b"ColorSpace") != Some(b"DeviceGray")
-                || dict_i64(document, smask_dict, b"BitsPerComponent") != Some(8)
-            {
-                return Ok(false);
-            }
-            Ok(stream_decoded_bytes(smask)? == *expected_alpha)
+/// Decodes the Flate streams that this crate compressed, so that verification does not depend on
+/// the compressor.
+fn decode_flate_streams(object: CanonicalObject) -> Result<CanonicalObject> {
+    let decode_entries = |entries: BTreeMap<Vec<u8>, CanonicalObject>| {
+        entries
+            .into_iter()
+            .map(|(key, value)| Ok((key, decode_flate_streams(value)?)))
+            .collect::<Result<BTreeMap<_, _>>>()
+    };
+    match object {
+        CanonicalObject::Array(items) => items
+            .into_iter()
+            .map(decode_flate_streams)
+            .collect::<Result<Vec<_>>>()
+            .map(CanonicalObject::Array),
+        CanonicalObject::Dictionary(entries) => {
+            decode_entries(entries).map(CanonicalObject::Dictionary)
         }
-        (Some(_), Err(_)) => Ok(false),
-        (None, Ok(smask_ref)) => Ok(matches!(resolve_object(document, smask_ref)?, Object::Null)),
-        (None, Err(_)) => Ok(true),
+        CanonicalObject::Stream { dict, content } => {
+            let mut dict = decode_entries(dict)?;
+            let flate = CanonicalObject::Name(b"FlateDecode".to_vec());
+            if dict.get(b"Filter".as_slice()) != Some(&flate)
+                || dict.contains_key(b"DecodeParms".as_slice())
+            {
+                return Ok(CanonicalObject::Stream { dict, content });
+            }
+            dict.remove(b"Filter".as_slice());
+            let mut stream = Stream::new(Dictionary::new(), content);
+            stream.dict.set("Filter", "FlateDecode");
+            let content = stream
+                .decompressed_content_with_limit(MAX_DECODED_STREAM_BYTES)
+                .map_err(Error::target)?;
+            Ok(CanonicalObject::Stream { dict, content })
+        }
+        other => Ok(other),
     }
 }
 
-pub(crate) fn overlay_page(
+fn canonical_asset(document: &Document, object: &Object) -> Result<CanonicalObject> {
+    canonicalize_object(document, object, &mut Vec::new()).and_then(decode_flate_streams)
+}
+
+/// The resource categories and canonical objects that the assets of a plan produce.
+fn expected_assets(plan: &Plan) -> Result<Vec<(&'static str, CanonicalObject)>> {
+    plan.assets
+        .iter()
+        .map(|asset| {
+            let mut document = Document::new();
+            let id = asset.install(&mut document)?;
+            let object = canonical_asset(&document, &Object::Reference(id))?;
+            Ok((asset.category(), object))
+        })
+        .collect()
+}
+
+fn overlay_page(
     document: &mut Document,
     page: ObjectId,
-    overlays: &[Overlay<'_>],
-    encoded_images: &BTreeMap<usize, EncodedImage>,
+    plan: &PagePlan,
+    assets: &[Asset],
+    installed: &mut BTreeMap<usize, ObjectId>,
 ) -> Result<()> {
     let original = page_contents(document, page)?;
-    let mut contents = Vec::with_capacity(original.len() + overlays.len() + 2);
+    let mut contents = Vec::with_capacity(original.len() + plan.overlays.len() + 2);
     if !original.is_empty() {
-        contents.push(content_stream(document, b"q\n".to_vec()));
+        contents.push(content_stream(document, plan.open.clone()));
         contents.extend(original);
-        contents.push(content_stream(document, b"\nQ\n".to_vec()));
+        contents.push(content_stream(document, plan.close.clone()));
     }
     let mut resources = cloned_page_resources(document, page)?;
-    let mut fonts = None;
-    let mut images = None;
-    for overlay in overlays {
-        if matches!(overlay.operation, Operation::Image { .. }) {
-            if images.is_none() {
-                images = Some(nested_dictionary(document, &resources, b"XObject")?);
+    let mut added = BTreeMap::<_, Dictionary>::new();
+    for overlay in &plan.overlays {
+        let asset = &assets[overlay.asset];
+        let id = match installed.get(&overlay.asset) {
+            Some(id) => *id,
+            None => {
+                let id = asset.install(document).map_err(|error| {
+                    Error::target(format!("operation {}: {error}", overlay.number))
+                })?;
+                installed.insert(overlay.asset, id);
+                id
             }
-            let encoded = encoded_images
-                .get(&overlay.number)
-                .expect("decoded overlay image");
-            let id = install_image(document, encoded)
-                .map_err(|error| Error::target(format!("operation {}: {error}", overlay.number)))?;
-            images
-                .as_mut()
-                .expect("image resources")
-                .set(overlay.resource.as_bytes(), id);
-        } else if fonts.is_none() {
-            let mut dictionary = nested_dictionary(document, &resources, b"Font")?;
-            dictionary.set(overlay.resource.as_bytes(), install_helvetica(document));
-            fonts = Some(dictionary);
+        };
+        let category = asset.category();
+        if !added.contains_key(category) {
+            let existing = nested_dictionary(document, &resources, category.as_bytes())?;
+            added.insert(category, existing);
         }
-        contents.push(content_stream(document, overlay.content()));
+        added
+            .get_mut(category)
+            .expect("category was inserted")
+            .set(overlay.resource.as_bytes(), id);
+        contents.push(content_stream(document, overlay.content.clone()));
     }
-    if let Some(fonts) = fonts {
-        resources.set("Font", fonts);
-    }
-    if let Some(images) = images {
-        resources.set("XObject", images);
+    // Font precedes XObject.
+    for (category, dictionary) in added {
+        resources.set(category, dictionary);
     }
     set_page_field(document, page, "Contents", contents)?;
     set_page_field(document, page, "Resources", resources)
 }
 
-pub(crate) fn apply_manifest(resolved: &ResolvedManifest) -> Result<PacketReport> {
-    let source = Pdf::load(&resolved.source)?;
-    check_source(resolved, &source)?;
-    let plan = overlay_plan(&resolved.manifest, &source)?;
-    protect_inputs(resolved, &plan)?;
-    let source_snapshots = snapshot_pages(&source)?;
-    let encoded_images = decode_overlay_images(resolved, &plan)?;
-    let Pdf {
-        mut document,
-        inspection,
-        page_ids,
-    } = source;
-    for (&page, overlays) in &plan {
-        overlay_page(&mut document, page_ids[&page], overlays, &encoded_images)
-            .map_err(|error| Error::target(format!("page {page}: {error}")))?;
+/// Everything about a source and a manifest that producing or verifying an output needs.
+struct Prepared {
+    document: Document,
+    page_ids: BTreeMap<u32, ObjectId>,
+    inspection: PdfInspection,
+    snapshots: BTreeMap<u32, PageSnapshot>,
+    plan: Plan,
+}
+
+impl Prepared {
+    fn load(manifest: &ValidatedManifest) -> Result<Self> {
+        let source = Pdf::load(manifest.source())?;
+        check_source(manifest, &source)?;
+        let plan = build_plan(manifest, &source)?;
+        let snapshots = snapshot_pages(&source)?;
+        Ok(Self {
+            document: source.document,
+            page_ids: source.page_ids,
+            inspection: source.inspection,
+            snapshots,
+            plan,
+        })
     }
-    let parent = resolved
-        .output
+
+    /// Consumes the source document and returns the bytes of the output.
+    fn render_output(&mut self) -> Result<Vec<u8>> {
+        let mut document = std::mem::take(&mut self.document);
+        let mut installed = BTreeMap::new();
+        for (page, page_plan) in &self.plan.pages {
+            overlay_page(
+                &mut document,
+                self.page_ids[page],
+                page_plan,
+                &self.plan.assets,
+                &mut installed,
+            )
+            .map_err(|error| Error::target(format!("page {page}: {error}")))?;
+        }
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).map_err(Error::other)?;
+        Ok(bytes)
+    }
+}
+
+/// Produces and verifies the output in memory, without writing any file.
+pub fn check_manifest(manifest: &ValidatedManifest) -> Result<PacketReport> {
+    protect_inputs(manifest)?;
+    let mut prepared = Prepared::load(manifest)?;
+    let bytes = prepared.render_output()?;
+    let candidate = Pdf::parse(manifest.output(), &bytes)?;
+    verify_output(manifest, &prepared, &candidate)
+}
+
+/// Writes the output PDF after verifying it.
+pub fn apply_manifest(manifest: &ValidatedManifest) -> Result<PacketReport> {
+    protect_inputs(manifest)?;
+    let mut prepared = Prepared::load(manifest)?;
+    let bytes = prepared.render_output()?;
+    let output = manifest.output();
+    let parent = output
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
@@ -857,81 +1006,56 @@ pub(crate) fn apply_manifest(resolved: &ResolvedManifest) -> Result<PacketReport
         .map_err(|error| Error::other(format!("{}: {error}", parent.display())))?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)
         .map_err(|error| Error::other(format!("{}: {error}", parent.display())))?;
-    document
-        .save_to(temporary.as_file_mut())
-        .map_err(Error::other)?;
-    drop(document);
-    temporary.as_file_mut().flush().map_err(Error::other)?;
+    temporary.write_all(&bytes).map_err(Error::other)?;
+    drop(bytes);
     temporary.as_file().sync_all().map_err(Error::other)?;
     let candidate = Pdf::load(temporary.path())?;
-    let report = verify_output(
-        resolved,
-        &inspection,
-        &source_snapshots,
-        &candidate,
-        &plan,
-        &encoded_images,
-    )?;
-    if sha256(&resolved.source)? != report.source_sha256 {
+    let report = verify_output(manifest, &prepared, &candidate)?;
+    if sha256(manifest.source())? != report.source_sha256 {
         return Err(Error::target("source PDF changed while applying manifest"));
     }
-    protect_inputs(resolved, &plan)?;
-    let permissions = match fs::metadata(&resolved.output) {
+    protect_inputs(manifest)?;
+    let permissions = match fs::metadata(output) {
         Ok(metadata) => metadata.permissions(),
         Err(error) if error.kind() == io::ErrorKind::NotFound => default_file_permissions(parent)?,
         Err(error) => {
-            return Err(Error::other(format!(
-                "{}: {error}",
-                resolved.output.display()
-            )));
+            return Err(Error::other(format!("{}: {error}", output.display())));
         }
     };
     temporary
         .as_file()
         .set_permissions(permissions)
-        .map_err(|error| Error::other(format!("{}: {error}", resolved.output.display())))?;
+        .map_err(|error| Error::other(format!("{}: {error}", output.display())))?;
     temporary
-        .persist(&resolved.output)
-        .map_err(|error| Error::other(format!("{}: {}", resolved.output.display(), error.error)))?;
+        .persist(output)
+        .map_err(|error| Error::other(format!("{}: {}", output.display(), error.error)))?;
     fs::File::open(parent)
         .and_then(|directory| directory.sync_all())
         .map_err(|error| Error::other(format!("{}: {error}", parent.display())))?;
     Ok(report)
 }
 
-pub(crate) fn verify_manifest(resolved: &ResolvedManifest) -> Result<PacketReport> {
-    let source = Pdf::load(&resolved.source)?;
-    check_source(resolved, &source)?;
-    let plan = overlay_plan(&resolved.manifest, &source)?;
-    let output = Pdf::load(&resolved.output)?;
-    let source_snapshots = snapshot_pages(&source)?;
-    let encoded_images = decode_overlay_images(resolved, &plan)?;
-    verify_output(
-        resolved,
-        &source.inspection,
-        &source_snapshots,
-        &output,
-        &plan,
-        &encoded_images,
-    )
+/// Verifies an existing output PDF.
+pub fn verify_manifest(manifest: &ValidatedManifest) -> Result<PacketReport> {
+    let prepared = Prepared::load(manifest)?;
+    let output = Pdf::load(manifest.output())?;
+    verify_output(manifest, &prepared, &output)
 }
 
-pub(crate) fn verify_output(
-    resolved: &ResolvedManifest,
-    source: &PdfInspection,
-    source_snapshots: &BTreeMap<u32, PageSnapshot>,
+fn verify_output(
+    manifest: &ValidatedManifest,
+    prepared: &Prepared,
     output: &Pdf,
-    plan: &BTreeMap<u32, Vec<Overlay<'_>>>,
-    encoded_images: &BTreeMap<usize, EncodedImage>,
 ) -> Result<PacketReport> {
+    let source = &prepared.inspection;
     let inspection = &output.inspection;
-    if let Some(expected) = &resolved.manifest.expected_output_sha256 {
-        if !inspection.sha256.eq_ignore_ascii_case(expected) {
-            return Err(Error::target(format!(
-                "output sha256 mismatch: expected {expected}, got {}",
-                inspection.sha256
-            )));
-        }
+    if let Some(expected) = manifest.expected_output_sha256()
+        && inspection.sha256 != *expected
+    {
+        return Err(Error::target(format!(
+            "output sha256 mismatch: expected {expected}, got {}",
+            inspection.sha256
+        )));
     }
     if source.page_count != inspection.page_count {
         return Err(Error::target(format!(
@@ -947,54 +1071,59 @@ pub(crate) fn verify_output(
             )));
         }
     }
-    if let Some(minimum) = resolved.manifest.min_output_bytes {
-        if inspection.bytes < minimum {
-            return Err(Error::target(format!(
-                "output is too small: {} < {minimum} bytes",
-                inspection.bytes
-            )));
-        }
+    if let Some(minimum) = manifest.manifest().min_output_bytes
+        && inspection.bytes < minimum
+    {
+        return Err(Error::target(format!(
+            "output is too small: {} < {minimum} bytes",
+            inspection.bytes
+        )));
     }
-    if let Some(maximum) = resolved.manifest.max_output_bytes {
-        if inspection.bytes > maximum {
-            return Err(Error::target(format!(
-                "output is too large: {} > {maximum} bytes",
-                inspection.bytes
-            )));
-        }
+    if let Some(maximum) = manifest.manifest().max_output_bytes
+        && inspection.bytes > maximum
+    {
+        return Err(Error::target(format!(
+            "output is too large: {} > {maximum} bytes",
+            inspection.bytes
+        )));
     }
-    for (&page, &page_id) in &output.page_ids {
-        let overlays = plan.get(&page).map_or(&[][..], Vec::as_slice);
-        let snapshot = source_snapshots
-            .get(&page)
+    let assets = expected_assets(&prepared.plan)?;
+    for (page, &page_id) in &output.page_ids {
+        let snapshot = prepared
+            .snapshots
+            .get(page)
             .ok_or_else(|| Error::target(format!("page {page}: missing source snapshot")))?;
         verify_page(
             &output.document,
             page_id,
             snapshot,
-            overlays,
-            encoded_images,
+            prepared.plan.pages.get(page),
+            &assets,
         )
         .map_err(|error| Error::target(format!("page {page}: {error}")))?;
     }
     Ok(PacketReport {
-        source_file: resolved.source.clone(),
+        source_file: manifest.source().to_path_buf(),
         source_sha256: source.sha256.clone(),
-        output_file: resolved.output.clone(),
+        output_file: manifest.output().to_path_buf(),
         output_sha256: inspection.sha256.clone(),
         output_bytes: inspection.bytes,
         page_count: inspection.page_count,
-        operation_count: resolved.manifest.operations.len(),
+        operation_count: manifest.manifest().operations.len(),
+        source_sha_pinned: manifest.expected_source_sha256().is_some(),
+        output_sha_pinned: manifest.expected_output_sha256().is_some(),
+        warnings: prepared.plan.warnings.clone(),
     })
 }
 
-pub(crate) fn verify_page(
+fn verify_page(
     document: &Document,
     page: ObjectId,
     snapshot: &PageSnapshot,
-    overlays: &[Overlay<'_>],
-    encoded_images: &BTreeMap<usize, EncodedImage>,
+    plan: Option<&PagePlan>,
+    assets: &[(&str, CanonicalObject)],
 ) -> Result<()> {
+    let overlays = plan.map_or(&[][..], |plan| plan.overlays.as_slice());
     let contents = page_contents(document, page)?;
     let start = contents
         .len()
@@ -1008,44 +1137,18 @@ pub(crate) fn verify_page(
             .map_err(Error::target)?;
         // The exact commands and marker must match, in manifest order, after original content.
         // Generated overlay streams are uncompressed.
-        if stream.dict.has(b"Filter") || stream.content != overlay.content() {
+        if stream.dict.has(b"Filter") || stream.content != overlay.content {
             return Err(Error::target(format!(
                 "operation {} content does not match the manifest",
                 overlay.number
             )));
         }
-        let matches = match overlay.operation {
-            Operation::Image { .. } => {
-                let encoded = encoded_images
-                    .get(&overlay.number)
-                    .ok_or_else(|| Error::target("missing decoded overlay image"))?;
-                let xobjects = nested_dictionary(document, &resources, b"XObject")?;
-                match xobjects
-                    .get(overlay.resource.as_bytes())
-                    .ok()
-                    .and_then(|value| resolve_object(document, value).ok())
-                {
-                    Some(Object::Stream(stream)) => {
-                        verify_image_xobject(document, stream, encoded)?
-                    }
-                    _ => false,
-                }
-            }
-            Operation::Text { .. } => {
-                let fonts = nested_dictionary(document, &resources, b"Font")?;
-                fonts
-                    .get(overlay.resource.as_bytes())
-                    .ok()
-                    .and_then(|value| resolve_object(document, value).ok())
-                    .and_then(|value| value.as_dict().ok())
-                    .is_some_and(|dictionary| {
-                        dictionary.len() == 3
-                            && dict_name(document, dictionary, b"Type") == Some(b"Font")
-                            && dict_name(document, dictionary, b"Subtype") == Some(b"Type1")
-                            && dict_name(document, dictionary, b"BaseFont") == Some(b"Helvetica")
-                    })
-            }
-        };
+        let (category, expected) = &assets[overlay.asset];
+        let matches = nested_dictionary(document, &resources, category.as_bytes())?
+            .get(overlay.resource.as_bytes())
+            .is_ok_and(|object| {
+                canonical_asset(document, object).is_ok_and(|asset| asset == *expected)
+            });
         if !matches {
             return Err(Error::target(format!(
                 "operation {} resource {} is missing or invalid",
@@ -1054,33 +1157,26 @@ pub(crate) fn verify_page(
         }
     }
 
-    let prefix = &contents[..start];
-    if overlays.is_empty() || snapshot.contents.is_empty() {
-        if prefix.len() != snapshot.contents.len() {
-            return Err(Error::target("original content streams were modified"));
-        }
-        for (object, expected) in prefix.iter().zip(&snapshot.contents) {
-            if snapshot_stream(document, object)? != *expected {
-                return Err(Error::target("original content streams were modified"));
+    let modified = || Error::target("original content streams were modified");
+    let mut original = &contents[..start];
+    if let Some(plan) = plan.filter(|_| !snapshot.contents.is_empty()) {
+        let [open, inner @ .., close] = original else {
+            return Err(modified());
+        };
+        for (object, expected) in [(open, &plan.open), (close, &plan.close)] {
+            let stream = snapshot_stream(document, object)?;
+            if !stream.dict.is_empty() || stream.content != *expected {
+                return Err(modified());
             }
         }
-    } else {
-        if prefix.len() != snapshot.contents.len() + 2 {
-            return Err(Error::target("original content streams were modified"));
-        }
-        let open = snapshot_stream(document, &prefix[0])?;
-        let close = snapshot_stream(document, &prefix[prefix.len() - 1])?;
-        if !open.dict.is_empty()
-            || open.content != b"q\n"
-            || !close.dict.is_empty()
-            || close.content != b"\nQ\n"
-        {
-            return Err(Error::target("original content streams were modified"));
-        }
-        for (object, expected) in prefix[1..prefix.len() - 1].iter().zip(&snapshot.contents) {
-            if snapshot_stream(document, object)? != *expected {
-                return Err(Error::target("original content streams were modified"));
-            }
+        original = inner;
+    }
+    if original.len() != snapshot.contents.len() {
+        return Err(modified());
+    }
+    for (object, expected) in original.iter().zip(&snapshot.contents) {
+        if snapshot_stream(document, object)? != *expected {
+            return Err(modified());
         }
     }
 
@@ -1098,16 +1194,15 @@ pub(crate) fn verify_page(
         return Err(Error::target("page Resources were modified"));
     }
 
-    let added_fonts = overlays
-        .iter()
-        .filter(|overlay| matches!(overlay.operation, Operation::Text { .. }))
-        .map(|overlay| overlay.resource.as_bytes())
-        .collect::<BTreeSet<_>>();
-    let added_xobjects = overlays
-        .iter()
-        .filter(|overlay| matches!(overlay.operation, Operation::Image { .. }))
-        .map(|overlay| overlay.resource.as_bytes())
-        .collect::<BTreeSet<_>>();
+    let added = |category| {
+        overlays
+            .iter()
+            .filter(|overlay| assets[overlay.asset].0 == category)
+            .map(|overlay| overlay.resource.as_bytes())
+            .collect::<BTreeSet<_>>()
+    };
+    let added_fonts = added("Font");
+    let added_xobjects = added("XObject");
 
     if added_fonts.is_empty()
         && !snapshot.had_font_dict
@@ -1156,7 +1251,10 @@ pub(crate) fn verify_page(
 
 #[cfg(test)]
 mod tests {
+    use lopdf::dictionary;
+
     use super::*;
+    use crate::manifest::Manifest;
 
     fn create_pdf(path: &Path) {
         let mut document = Document::with_version("1.5");
@@ -1201,16 +1299,18 @@ mod tests {
             .save(&signature)
             .unwrap();
         let source_before = fs::read(&source).unwrap();
-        let resolved = ResolvedManifest {
-            manifest: Manifest {
+        let resolved = ValidatedManifest::new(
+            Manifest {
                 schema: 1,
                 source: source.clone(),
                 output: output.clone(),
-                expected_source_sha256: Some(sha256(&source).unwrap()),
+                expected_source_sha256: Some(sha256(&source).unwrap().to_string()),
                 expected_output_sha256: None,
                 expected_page_count: Some(1),
                 min_output_bytes: Some(100),
                 max_output_bytes: None,
+                allow_invalidating_signatures: false,
+                coordinate_space: None,
                 operations: vec![
                     Operation::Image {
                         page: 1,
@@ -1226,20 +1326,23 @@ mod tests {
                         x: 100.0,
                         y: 180.0,
                         size: 9.0,
+                        font: None,
                     },
                 ],
             },
-            source,
-            output,
-            manifest_file: directory.path().join("manifest.json"),
-        };
+            &directory.path().join("manifest.json"),
+        )
+        .unwrap();
+        let checked = check_manifest(&resolved).unwrap();
+        assert!(!output.exists());
         let report = apply_manifest(&resolved).unwrap();
+        assert_eq!(checked.output_sha256, report.output_sha256);
         assert_eq!(report.page_count, 1);
         assert_eq!(report.operation_count, 2);
-        assert_eq!(fs::read(&resolved.source).unwrap(), source_before);
+        assert_eq!(fs::read(&source).unwrap(), source_before);
         verify_manifest(&resolved).unwrap();
 
-        let output_document = Document::load(&resolved.output).unwrap();
+        let output_document = Document::load(&output).unwrap();
         let output_page = output_document.get_pages()[&1];
         let contents = output_document
             .get_object(output_page)
@@ -1296,14 +1399,10 @@ mod tests {
                 x,
                 y,
                 size,
+                font: None,
             };
-            let overlay = Overlay {
-                number: index,
-                operation: &operation,
-                resource: "DPFont".to_string(),
-            };
-            let bytes = overlay.content();
-            let decoded = lopdf::content::Content::decode(&bytes).unwrap();
+            let content = legacy_content(index, "DPFont", &operation, &Font::Helvetica);
+            let decoded = lopdf::content::Content::decode(content.as_bytes()).unwrap();
             assert_eq!(decoded.operations.len(), 5);
             assert_eq!(decoded.operations[0].operator, "BT");
             assert_eq!(decoded.operations[1].operator, "Tf");

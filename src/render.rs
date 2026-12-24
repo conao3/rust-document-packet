@@ -1,40 +1,221 @@
 use std::{
-    collections::BTreeSet,
-    fs,
+    fmt, fs, io,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, ExitStatus, Stdio},
+    str::FromStr,
+    thread,
+    time::{Duration, Instant},
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     error::{Error, Result},
-    pdf::inspect_pdf,
+    pdf::Pdf,
+    sha256::Sha256Hex,
 };
 
+const MAX_TRACKING_BYTES: u64 = 16 * 1024 * 1024;
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// The result of rendering a PDF.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "PascalCase")]
-pub(crate) struct RenderReport {
-    pub(crate) output_dir: PathBuf,
-    pub(crate) page_count: usize,
-    pub(crate) pages: Vec<RenderedPage>,
+pub struct RenderReport {
+    pub output_dir: PathBuf,
+    pub page_count: usize,
+    /// Digest of the PDF bytes that were rendered.
+    pub sha256: Sha256Hex,
+    pub pages: Vec<RenderedPage>,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "PascalCase")]
-pub(crate) struct RenderedPage {
-    pub(crate) page: u32,
-    pub(crate) image_file: PathBuf,
+pub struct RenderedPage {
+    pub page: u32,
+    pub image_file: PathBuf,
 }
 
-pub(crate) fn render_pdf(
-    pdf: &Path,
+/// A file name prefix of ASCII letters, digits, `-` and `_`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilePrefix(String);
+
+impl FromStr for FilePrefix {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        if value.is_empty()
+            || !value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return Err(Error::target(
+                "may contain only ASCII letters, digits, '-' and '_'",
+            ));
+        }
+        Ok(Self(value.to_string()))
+    }
+}
+
+impl fmt::Display for FilePrefix {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// A resolution of 72 to 600 dots per inch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dpi(u32);
+
+impl FromStr for Dpi {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        value
+            .parse()
+            .ok()
+            .filter(|dpi| (72..=600).contains(dpi))
+            .map(Self)
+            .ok_or_else(|| Error::target("must be an integer between 72 and 600"))
+    }
+}
+
+/// How to render a PDF.
+#[derive(Debug, Clone)]
+pub struct RenderOptions {
+    pub prefix: FilePrefix,
+    pub dpi: Dpi,
+    /// Stops `pdftoppm` and fails when rendering takes longer.
+    pub timeout: Option<Duration>,
+    /// Copies the diagnostics of `pdftoppm` to standard error.
+    pub debug: bool,
+}
+
+/// The files of a render, recorded next to them as `<prefix>.manifest.json`.
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+struct Tracking {
+    rendered_files: Vec<TrackedFile>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+struct TrackedFile {
+    name: String,
+    sha256: String,
+}
+
+fn load_tracking(path: &Path) -> Result<Tracking> {
+    let describe = |error: &dyn fmt::Display| Error::target(format!("{}: {error}", path.display()));
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() && metadata.len() <= MAX_TRACKING_BYTES => (),
+        Ok(_) => return Err(describe(&"not a render tracking file")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Tracking::default()),
+        Err(error) => return Err(Error::other(format!("{}: {error}", path.display()))),
+    }
+    let bytes =
+        fs::read(path).map_err(|error| Error::other(format!("{}: {error}", path.display())))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|error| describe(&format_args!("not a render tracking file: {error}")))
+}
+
+/// Runs a command to completion, or kills it after the timeout and returns `None`.
+fn wait_with_timeout(
+    command: &mut Command,
+    timeout: Option<Duration>,
+) -> io::Result<Option<ExitStatus>> {
+    let mut child = command.spawn()?;
+    let Some(timeout) = timeout else {
+        return child.wait().map(Some);
+    };
+    let started = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if started.elapsed() >= timeout {
+            child.kill()?;
+            child.wait()?;
+            return Ok(None);
+        }
+        thread::sleep(POLL_INTERVAL);
+    }
+}
+
+fn run_pdftoppm(staging: &Path, options: &RenderOptions) -> Result<()> {
+    let stderr_path = staging.join("stderr.txt");
+    let stderr_file = fs::File::create(&stderr_path).map_err(Error::other)?;
+    let status = wait_with_timeout(
+        Command::new("pdftoppm")
+            .arg("-png")
+            .arg("-r")
+            .arg(options.dpi.0.to_string())
+            .arg(staging.join("input.pdf"))
+            .arg(staging.join("page"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(stderr_file),
+        options.timeout,
+    )
+    .map_err(|error| Error::other(format!("failed to run pdftoppm: {error}")))?;
+    let stderr = fs::read(&stderr_path).map_err(Error::other)?;
+    let stderr = String::from_utf8_lossy(&stderr);
+    if options.debug && !stderr.trim().is_empty() {
+        eprintln!("debug: pdftoppm stderr: {}", stderr.trim());
+    }
+    let Some(status) = status else {
+        return Err(Error::target(format!(
+            "pdftoppm did not finish within {} seconds",
+            options.timeout.unwrap_or_default().as_secs_f64()
+        )));
+    };
+    if !status.success() {
+        let summary = summarize_stderr(&stderr);
+        return Err(Error::target(if summary.is_empty() {
+            format!("pdftoppm exited with {status}")
+        } else {
+            format!("pdftoppm exited with {status}: {summary}")
+        }));
+    }
+    Ok(())
+}
+
+/// Removes the files of the previous render that this render did not replace and nobody changed.
+fn remove_stale_files(
     output_dir: &Path,
     prefix: &str,
-    dpi: u32,
-    debug: bool,
-) -> Result<RenderReport> {
-    let inspection = inspect_pdf(pdf, false)?;
+    previous: &Tracking,
+    current: &Tracking,
+    is_input: impl Fn(&str) -> bool,
+) -> Result<()> {
+    for stale in &previous.rendered_files {
+        if rendered_page_number(&stale.name, prefix).is_none()
+            || current
+                .rendered_files
+                .iter()
+                .any(|file| file.name == stale.name)
+            || is_input(&stale.name)
+        {
+            continue;
+        }
+        let path = output_dir.join(&stale.name);
+        if !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
+            continue;
+        }
+        let describe = |error| Error::other(format!("{}: {error}", path.display()));
+        if Sha256Hex::digest(&fs::read(&path).map_err(describe)?).as_str() == stale.sha256 {
+            fs::remove_file(&path).map_err(describe)?;
+        }
+    }
+    Ok(())
+}
+
+/// Renders every page of a PDF to `<prefix>-NNN.png` in `output_dir` with `pdftoppm`.
+pub fn render_pdf(pdf: &Path, output_dir: &Path, options: &RenderOptions) -> Result<RenderReport> {
+    let prefix = options.prefix.0.as_str();
+    let bytes =
+        fs::read(pdf).map_err(|error| Error::target(format!("{}: {error}", pdf.display())))?;
+    let inspection = Pdf::parse(pdf, &bytes)?.inspection;
     let input = fs::canonicalize(pdf)
         .map_err(|error| Error::target(format!("{}: {error}", pdf.display())))?;
     fs::create_dir_all(output_dir)
@@ -54,38 +235,28 @@ pub(crate) fn render_pdf(
                 .ok()
                 .map(|parent| parent.join(name))
         });
-    let replaces_input = |name: &str| {
+    let is_input = |name: &str| {
         let destination = output_root.join(name);
         destination == input || named_input.as_ref() == Some(&destination)
     };
+    let tracking_name = format!("{prefix}.manifest.json");
+    if is_input(&tracking_name)
+        || (1..=inspection.page_count as u32)
+            .any(|page| is_input(&format_page_filename(prefix, page, inspection.page_count)))
+    {
+        return Err(Error::target(
+            "rendered pages would overwrite the input PDF",
+        ));
+    }
+    let tracking_path = output_dir.join(&tracking_name);
+    let previous = load_tracking(&tracking_path)?;
+
     let staging = tempfile::tempdir_in(&output_root)
         .map_err(|error| Error::other(format!("{}: {error}", output_dir.display())))?;
-    let output = Command::new("pdftoppm")
-        .arg("-png")
-        .arg("-r")
-        .arg(dpi.to_string())
-        .arg(&input)
-        .arg(staging.path().join("page"))
-        .output()
-        .map_err(|error| Error::other(format!("failed to run pdftoppm: {error}")))?;
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if debug && !stderr.trim().is_empty() {
-        eprintln!("debug: pdftoppm stderr: {}", stderr.trim());
-    }
-    if !output.status.success() {
-        let summary = summarize_stderr(&stderr);
-        return if summary.is_empty() {
-            Err(Error::target(format!(
-                "pdftoppm exited with {}",
-                output.status
-            )))
-        } else {
-            Err(Error::target(format!(
-                "pdftoppm exited with {}: {summary}",
-                output.status
-            )))
-        };
-    }
+    // Rendering a copy guarantees that the reported digest is that of the rendered bytes.
+    fs::write(staging.path().join("input.pdf"), &bytes).map_err(Error::other)?;
+    drop(bytes);
+    run_pdftoppm(staging.path(), options)?;
     let mut rendered = Vec::new();
     for entry in fs::read_dir(staging.path()).map_err(Error::other)? {
         let entry = entry.map_err(Error::other)?;
@@ -105,47 +276,36 @@ pub(crate) fn render_pdf(
             inspection.page_count
         )));
     }
-    if rendered.iter().any(|(page, _)| {
-        replaces_input(&format_page_filename(prefix, *page, inspection.page_count))
-    }) {
-        return Err(Error::target(
-            "rendered pages would overwrite the input PDF",
-        ));
-    }
     let mut pages = Vec::with_capacity(rendered.len());
-    let mut retained = BTreeSet::new();
+    let mut current = Tracking::default();
     for (page, source) in rendered {
         let name = format_page_filename(prefix, page, inspection.page_count);
         let destination = output_dir.join(&name);
+        let sha256 = Sha256Hex::digest(&fs::read(&source).map_err(Error::other)?).to_string();
         fs::rename(source, &destination)
             .map_err(|error| Error::other(format!("{}: {error}", destination.display())))?;
-        retained.insert(name);
+        current.rendered_files.push(TrackedFile { name, sha256 });
         pages.push(RenderedPage {
             page,
             image_file: destination,
         });
     }
-    for entry in fs::read_dir(output_dir).map_err(Error::other)? {
-        let entry = entry.map_err(Error::other)?;
-        let name = entry.file_name();
-        if let Some(name) = name.to_str() {
-            if rendered_page_number(name, prefix).is_some()
-                && !retained.contains(name)
-                && !replaces_input(name)
-                && entry.file_type().map_err(Error::other)?.is_file()
-            {
-                fs::remove_file(entry.path()).map_err(Error::other)?;
-            }
-        }
-    }
+    remove_stale_files(output_dir, prefix, &previous, &current, is_input)?;
+    let staged_tracking = staging.path().join(&tracking_name);
+    let mut tracking = serde_json::to_vec_pretty(&current).map_err(Error::other)?;
+    tracking.push(b'\n');
+    fs::write(&staged_tracking, tracking)
+        .and_then(|()| fs::rename(&staged_tracking, &tracking_path))
+        .map_err(|error| Error::other(format!("{}: {error}", tracking_path.display())))?;
     Ok(RenderReport {
         output_dir: output_dir.to_path_buf(),
         page_count: pages.len(),
+        sha256: inspection.sha256,
         pages,
     })
 }
 
-pub(crate) fn format_page_filename(prefix: &str, page: u32, page_count: usize) -> String {
+fn format_page_filename(prefix: &str, page: u32, page_count: usize) -> String {
     let width = page_count.to_string().len().max(3);
     format!("{prefix}-{page:0width$}.png")
 }
@@ -164,7 +324,7 @@ fn summarize_stderr(stderr: &str) -> String {
     summary
 }
 
-pub(crate) fn rendered_page_number(name: &str, prefix: &str) -> Option<u32> {
+fn rendered_page_number(name: &str, prefix: &str) -> Option<u32> {
     let digits = name
         .strip_prefix(prefix)?
         .strip_prefix('-')?

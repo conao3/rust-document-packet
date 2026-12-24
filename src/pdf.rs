@@ -6,9 +6,11 @@ use std::{
 
 use lopdf::{Document, Object, ObjectId};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 
-use crate::error::{Error, Result};
+use crate::{
+    error::{Error, Result},
+    sha256::Sha256Hex,
+};
 
 pub(crate) struct Pdf {
     pub document: Document,
@@ -16,11 +18,12 @@ pub(crate) struct Pdf {
     pub page_ids: BTreeMap<u32, ObjectId>,
 }
 
+/// Identity and page attributes of a PDF.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "PascalCase")]
-pub(crate) struct PdfInspection {
+pub struct PdfInspection {
     pub pdf_file: PathBuf,
-    pub sha256: String,
+    pub sha256: Sha256Hex,
     pub bytes: u64,
     pub page_count: usize,
     pub pages: Vec<PageInspection>,
@@ -28,31 +31,52 @@ pub(crate) struct PdfInspection {
 
 #[derive(Debug, Serialize, PartialEq)]
 #[serde(rename_all = "PascalCase")]
-pub(crate) struct PageInspection {
+pub struct PageInspection {
     pub page: u32,
-    width_points: f64,
-    height_points: f64,
-    rotation: i64,
+    pub width_points: f64,
+    pub height_points: f64,
+    pub rotation: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    geometry: Option<PageGeometry>,
+    pub geometry: Option<PageGeometry>,
 }
 
 #[derive(Debug, Serialize, PartialEq)]
 #[serde(rename_all = "PascalCase")]
-struct PageGeometry {
-    media_box: [f64; 4],
-    crop_box: [f64; 4],
-    visible_box: [f64; 4],
-    user_unit: f64,
-    display_width_points: f64,
-    display_height_points: f64,
+pub struct PageGeometry {
+    pub media_box: [f64; 4],
+    pub crop_box: [f64; 4],
+    pub visible_box: [f64; 4],
+    pub user_unit: f64,
+    pub display_width_points: f64,
+    pub display_height_points: f64,
+}
+
+impl PageInspection {
+    fn loaded_geometry(&self) -> &PageGeometry {
+        self.geometry
+            .as_ref()
+            .expect("loaded pages have a geometry")
+    }
+
+    pub(crate) fn visible_box(&self) -> [f64; 4] {
+        self.loaded_geometry().visible_box
+    }
+
+    pub(crate) fn user_unit(&self) -> f64 {
+        self.loaded_geometry().user_unit
+    }
 }
 
 impl Pdf {
     pub fn load(path: &Path) -> Result<Self> {
         let bytes = fs::read(path)
             .map_err(|error| Error::target(format!("{}: {error}", path.display())))?;
-        let document = Document::load_mem(&bytes)
+        Self::parse(path, &bytes)
+    }
+
+    /// Parses the bytes of the PDF at `path`.
+    pub fn parse(path: &Path, bytes: &[u8]) -> Result<Self> {
+        let document = Document::load_mem(bytes)
             .map_err(|error| Error::target(format!("{}: {error}", path.display())))?;
         if document.is_encrypted() || document.was_encrypted() || document.trailer.has(b"Encrypt") {
             return Err(Error::target(format!(
@@ -77,7 +101,7 @@ impl Pdf {
             .collect::<Result<Vec<_>>>()?;
         let inspection = PdfInspection {
             pdf_file: path.to_path_buf(),
-            sha256: digest(&bytes),
+            sha256: Sha256Hex::digest(bytes),
             bytes: bytes.len() as u64,
             page_count: pages.len(),
             pages,
@@ -88,13 +112,40 @@ impl Pdf {
             page_ids,
         })
     }
+
+    /// Whether the document has digital signatures, which any rewrite invalidates.
+    pub fn is_signed(&self) -> bool {
+        let signature_flags = self
+            .document
+            .catalog()
+            .ok()
+            .and_then(|catalog| attribute(&self.document, catalog, b"AcroForm").ok()?)
+            .and_then(|form| form.as_dict().ok())
+            .and_then(|form| attribute(&self.document, form, b"SigFlags").ok()?)
+            .and_then(|flags| flags.as_i64().ok())
+            .unwrap_or(0);
+        // SignaturesExist and AppendOnly
+        signature_flags & 0b11 != 0 || self.document.objects.values().any(contains_signature)
+    }
 }
 
-pub(crate) fn digest(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
+fn contains_signature(object: &Object) -> bool {
+    match object {
+        Object::Array(items) => items.iter().any(contains_signature),
+        Object::Dictionary(dictionary) => {
+            dictionary.has_type(b"Sig")
+                || dictionary.has_type(b"DocTimeStamp")
+                || (dictionary.has(b"ByteRange") && dictionary.has(b"Contents"))
+                || dictionary
+                    .iter()
+                    .any(|(_, value)| contains_signature(value))
+        }
+        _ => false,
+    }
 }
 
-pub(crate) fn inspect_pdf(path: &Path, include_geometry: bool) -> Result<PdfInspection> {
+/// Inspects a PDF, optionally with the boxes and display dimensions of its pages.
+pub fn inspect_pdf(path: &Path, include_geometry: bool) -> Result<PdfInspection> {
     let mut inspection = Pdf::load(path)?.inspection;
     if !include_geometry {
         for page in &mut inspection.pages {

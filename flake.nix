@@ -49,6 +49,7 @@
           devShells.default = pkgs.mkShell {
             packages = with pkgs; [
               cargo
+              cargo-deny
               clippy
               poppler-utils
               rust-analyzer
@@ -61,7 +62,7 @@
             nixfmt.enable = true;
             rustfmt = {
               enable = true;
-              edition = "2021";
+              edition = "2024";
             };
           };
         };

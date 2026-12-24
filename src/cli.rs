@@ -1,22 +1,20 @@
 use std::{
     cell::Cell,
     ffi::OsString,
-    fs,
+    fmt, fs,
     io::{self, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
+    str::FromStr,
+    time::Duration,
 };
 
 use clap::{ArgMatches, Args, CommandFactory, Parser, Subcommand, ValueEnum};
-use serde::Serialize;
-use serde_json::Value;
-
-use crate::{
-    error::{Error, Result},
-    manifest::load_manifest,
-    packet::{apply_manifest, verify_manifest},
-    pdf::inspect_pdf,
-    render::render_pdf,
+use document_packet::{
+    Dpi, FilePrefix, MANIFEST_JSON_SCHEMA, PacketReport, RenderOptions, ValidatedManifest,
+    apply_manifest, check_manifest, inspect_pdf, load_manifest, render_pdf, verify_manifest,
 };
+use serde::Serialize;
+use serde_json::{Value, json};
 
 const MAX_PARAMFILE_BYTES: u64 = 1024 * 1024;
 const VALUE_OPTIONS: &[&str] = &[
@@ -25,8 +23,75 @@ const VALUE_OPTIONS: &[&str] = &[
     "--output-dir",
     "--prefix",
     "--dpi",
+    "--timeout-seconds",
     "--manifest-file",
 ];
+
+#[derive(Debug)]
+enum CliError {
+    Clap(clap::Error),
+    Usage(String),
+    Operation(document_packet::Error),
+    Other(String),
+}
+
+type Result<T> = std::result::Result<T, CliError>;
+
+impl CliError {
+    fn code(&self) -> &'static str {
+        match self {
+            Self::Clap(_) | Self::Usage(_) => "Usage",
+            Self::Operation(document_packet::Error::Target(_)) => "Target",
+            Self::Operation(_) | Self::Other(_) => "Environment",
+        }
+    }
+
+    fn exit_code(&self) -> i32 {
+        match self.code() {
+            "Usage" => 252,
+            "Target" => 254,
+            _ => 255,
+        }
+    }
+
+    fn write_to_stderr(&self, format: OutputFormat) {
+        let message = self.to_string();
+        let text = match (self, format) {
+            (_, OutputFormat::Json) => {
+                let message = message.trim_end();
+                json!({
+                    "Error": {
+                        "Code": self.code(),
+                        "ExitCode": self.exit_code(),
+                        "Message": message.strip_prefix("error: ").unwrap_or(message),
+                    }
+                })
+                .to_string()
+                    + "\n"
+            }
+            (Self::Clap(_), _) => message,
+            _ => format!("error: {message}\n"),
+        };
+        // Nothing can report a failure to write to stderr.
+        let _ = io::stderr().write_all(text.as_bytes());
+    }
+}
+
+impl fmt::Display for CliError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Clap(error) => write!(formatter, "{}", error.render()),
+            Self::Operation(error) => write!(formatter, "{error}"),
+            Self::Usage(message) | Self::Other(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl From<document_packet::Error> for CliError {
+    fn from(error: document_packet::Error) -> Self {
+        Self::Operation(error)
+    }
+}
 
 thread_local! {
     static STDIN_CONSUMED: Cell<bool> = const { Cell::new(false) };
@@ -90,12 +155,16 @@ enum ManifestCommands {
     ApplyManifest(ManifestArgs),
     #[command(about = "Verify an output PDF against its manifest")]
     VerifyManifest(ManifestArgs),
+    #[command(about = "Validate a manifest and report its output without writing any file")]
+    CheckManifest(ManifestArgs),
+    #[command(about = "Print the JSON Schema of manifest files")]
+    DescribeSchema,
 }
 
 #[derive(Args)]
 struct DescribePdfArgs {
-    #[arg(long, value_name = "PATH", value_parser = parse_value::<PathBuf>, help = "PDF to inspect")]
-    pdf_file: PathBuf,
+    #[arg(long, value_name = "PATH", value_parser = parse_path, help = "PDF to inspect")]
+    pdf_file: PathArg,
     #[arg(
         long,
         overrides_with = "no_page_geometry",
@@ -112,24 +181,31 @@ struct DescribePdfArgs {
 
 #[derive(Args)]
 struct RenderPagesArgs {
-    #[arg(long, value_name = "PATH", value_parser = parse_value::<PathBuf>, help = "PDF to render")]
-    pdf_file: PathBuf,
+    #[arg(long, value_name = "PATH", value_parser = parse_path, help = "PDF to render")]
+    pdf_file: PathArg,
     #[arg(
         long,
         value_name = "PATH",
-        value_parser = parse_value::<PathBuf>,
+        value_parser = parse_path,
         help = "Directory that receives <prefix>-NNN.png"
     )]
-    output_dir: PathBuf,
+    output_dir: PathArg,
     #[arg(
         long,
         default_value = "page",
-        value_parser = parse_prefix,
+        value_parser = parse_value::<FilePrefix>,
         help = "File name prefix (ASCII letters, digits, '-' and '_')"
     )]
-    prefix: String,
-    #[arg(long, default_value = "144", value_parser = parse_dpi, help = "Resolution, 72 to 600")]
-    dpi: u32,
+    prefix: FilePrefix,
+    #[arg(long, default_value = "144", value_parser = parse_value::<Dpi>, help = "Resolution, 72 to 600")]
+    dpi: Dpi,
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        value_parser = parse_timeout,
+        help = "Stop pdftoppm and fail after this many seconds, 1 to 86400 [default: no limit]"
+    )]
+    timeout_seconds: Option<Duration>,
 }
 
 #[derive(Args)]
@@ -137,10 +213,43 @@ struct ManifestArgs {
     #[arg(
         long,
         value_name = "PATH",
-        value_parser = parse_value::<PathBuf>,
+        value_parser = parse_path,
         help = "Manifest JSON; relative paths inside it resolve from its directory"
     )]
-    manifest_file: PathBuf,
+    manifest_file: PathArg,
+}
+
+/// A path parameter that remembers which parameter file it was read from.
+#[derive(Clone)]
+struct PathArg {
+    path: PathBuf,
+    reference: Option<String>,
+}
+
+impl PathArg {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Names the parameter file in an error about the path, because the content of a parameter
+    /// file that was given by mistake may be secret.
+    fn conceal(&self, error: document_packet::Error) -> document_packet::Error {
+        use document_packet::Error;
+
+        let Some(reference) = &self.reference else {
+            return error;
+        };
+        let content = self.path.display().to_string();
+        let replace = |message: String| match message.strip_prefix(&content) {
+            Some(rest) if rest.starts_with([':', '/']) => format!("path in {reference}{rest}"),
+            _ => message,
+        };
+        match error {
+            Error::Target(message) => Error::Target(replace(message)),
+            Error::Other(message) => Error::Other(replace(message)),
+            error => error,
+        }
+    }
 }
 
 fn reset_stdin_state() {
@@ -173,7 +282,8 @@ fn read_paramfile(path: &str) -> io::Result<String> {
             format!("parameter file exceeds maximum size of {MAX_PARAMFILE_BYTES} bytes"),
         ));
     }
-    String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    String::from_utf8(bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "parameter file is not UTF-8"))
 }
 
 fn read_value(raw: &str) -> std::result::Result<String, String> {
@@ -193,32 +303,28 @@ fn read_value(raw: &str) -> std::result::Result<String, String> {
 
 fn parse_value<T>(raw: &str) -> std::result::Result<T, String>
 where
-    T: std::str::FromStr,
-    T::Err: std::fmt::Display,
+    T: FromStr,
+    T::Err: fmt::Display,
 {
     read_value(raw)?
         .parse()
         .map_err(|error: T::Err| error.to_string())
 }
 
-fn parse_dpi(raw: &str) -> std::result::Result<u32, String> {
-    let dpi: u32 = parse_value(raw)?;
-    if !(72..=600).contains(&dpi) {
-        return Err("must be between 72 and 600".to_string());
-    }
-    Ok(dpi)
+fn parse_path(raw: &str) -> std::result::Result<PathArg, String> {
+    Ok(PathArg {
+        path: parse_value(raw)?,
+        reference: raw.starts_with("file://").then(|| raw.to_string()),
+    })
 }
 
-fn parse_prefix(raw: &str) -> std::result::Result<String, String> {
-    let prefix = read_value(raw)?;
-    if prefix.is_empty()
-        || !prefix
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
-    {
-        return Err("may contain only ASCII letters, digits, '-' and '_'".to_string());
-    }
-    Ok(prefix)
+fn parse_timeout(raw: &str) -> std::result::Result<Duration, String> {
+    read_value(raw)?
+        .parse()
+        .ok()
+        .filter(|seconds| (1..=86_400).contains(seconds))
+        .map(Duration::from_secs)
+        .ok_or_else(|| "must be an integer between 1 and 86400".to_string())
 }
 
 fn write_stdout(text: &str) -> Result<()> {
@@ -229,31 +335,48 @@ fn write_stdout(text: &str) -> Result<()> {
     {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-        Err(error) => Err(Error::other(format!("failed to write stdout: {error}"))),
+        Err(error) => Err(CliError::Other(format!("failed to write stdout: {error}"))),
     }
 }
 
+/// Finds the output format before the command line is parsed, so that syntax errors use it too.
+fn requested_format(argv: &[OsString]) -> OutputFormat {
+    let mut format = OutputFormat::Json;
+    let mut arguments = argv.iter().skip(1).filter_map(|argument| argument.to_str());
+    while let Some(argument) = arguments.next() {
+        let value = match argument.strip_prefix("--output") {
+            Some("") => arguments.next(),
+            Some(rest) => rest.strip_prefix('='),
+            None if argument == "--" => break,
+            None => None,
+        };
+        if let Some(parsed) = value.and_then(|value| OutputFormat::from_str(value, false).ok()) {
+            format = parsed;
+        }
+    }
+    format
+}
+
 pub(crate) fn main() -> i32 {
-    match run(std::env::args_os().collect()) {
+    let argv = std::env::args_os().collect::<Vec<_>>();
+    let format = requested_format(&argv);
+    match run(argv) {
         Ok(()) => 0,
         Err(error) => {
-            match &error {
-                Error::Clap(_) => eprint!("{error}"),
-                _ => eprintln!("error: {error}"),
-            }
+            error.write_to_stderr(format);
             error.exit_code()
         }
     }
 }
 
-pub(crate) fn run(argv: Vec<OsString>) -> Result<()> {
+fn run(argv: Vec<OsString>) -> Result<()> {
     reset_stdin_state();
     let mut argv = argv
         .into_iter()
         .map(|argument| {
             argument
                 .into_string()
-                .map_err(|argument| Error::usage(format!("argument is not UTF-8: {argument:?}")))
+                .map_err(|argument| CliError::Usage(format!("argument is not UTF-8: {argument:?}")))
         })
         .collect::<Result<Vec<_>>>()?;
     rewrite_help(&mut argv);
@@ -281,7 +404,7 @@ pub(crate) fn run(argv: Vec<OsString>) -> Result<()> {
     }
 }
 
-pub(crate) fn rewrite_help(argv: &mut [String]) {
+fn rewrite_help(argv: &mut [String]) {
     if argv.iter().skip(1).any(|argument| argument == "--") {
         return;
     }
@@ -298,7 +421,7 @@ fn clap_exit(error: clap::Error) -> Result<()> {
     if error.exit_code() == 0 {
         return write_stdout(&error.to_string());
     }
-    Err(Error::Clap(error))
+    Err(CliError::Clap(error))
 }
 
 fn leaf_matches(matches: &ArgMatches) -> Option<(&str, &str, &ArgMatches)> {
@@ -324,30 +447,54 @@ fn execute(command: Commands, debug: bool) -> Result<Value> {
     match command {
         Commands::Pdf(PdfCommands::DescribePdf(args)) => {
             let include_geometry = args.page_geometry && !args.no_page_geometry;
-            to_value(&inspect_pdf(&args.pdf_file, include_geometry)?)
+            let inspection = inspect_pdf(args.pdf_file.path(), include_geometry)
+                .map_err(|error| args.pdf_file.conceal(error))?;
+            to_value(&inspection)
         }
-        Commands::Pdf(PdfCommands::RenderPages(args)) => to_value(&render_pdf(
-            &args.pdf_file,
-            &args.output_dir,
-            &args.prefix,
-            args.dpi,
-            debug,
-        )?),
+        Commands::Pdf(PdfCommands::RenderPages(args)) => {
+            let options = RenderOptions {
+                prefix: args.prefix,
+                dpi: args.dpi,
+                timeout: args.timeout_seconds,
+                debug,
+            };
+            let report = render_pdf(args.pdf_file.path(), args.output_dir.path(), &options)
+                .map_err(|error| args.output_dir.conceal(args.pdf_file.conceal(error)))?;
+            to_value(&report)
+        }
         Commands::Manifest(ManifestCommands::ApplyManifest(args)) => {
-            to_value(&apply_manifest(&load_manifest(&args.manifest_file)?)?)
+            run_manifest(&args, apply_manifest)
         }
         Commands::Manifest(ManifestCommands::VerifyManifest(args)) => {
-            to_value(&verify_manifest(&load_manifest(&args.manifest_file)?)?)
+            run_manifest(&args, verify_manifest)
+        }
+        Commands::Manifest(ManifestCommands::CheckManifest(args)) => {
+            run_manifest(&args, check_manifest)
+        }
+        Commands::Manifest(ManifestCommands::DescribeSchema) => {
+            serde_json::from_str(MANIFEST_JSON_SCHEMA)
+                .map_err(|error| CliError::Other(error.to_string()))
         }
     }
 }
 
+fn run_manifest(
+    args: &ManifestArgs,
+    action: fn(&ValidatedManifest) -> document_packet::Result<PacketReport>,
+) -> Result<Value> {
+    let report = load_manifest(args.manifest_file.path())
+        .and_then(|manifest| action(&manifest))
+        .map_err(|error| args.manifest_file.conceal(error))?;
+    to_value(&report)
+}
+
 fn to_value<T: Serialize>(value: &T) -> Result<Value> {
-    serde_json::to_value(value).map_err(Error::other)
+    serde_json::to_value(value).map_err(|error| CliError::Other(error.to_string()))
 }
 
 fn print_json(value: &Value) -> Result<()> {
-    let mut rendered = serde_json::to_string_pretty(value).map_err(Error::other)?;
+    let mut rendered =
+        serde_json::to_string_pretty(value).map_err(|error| CliError::Other(error.to_string()))?;
     rendered.push('\n');
     write_stdout(&rendered)
 }
@@ -399,6 +546,7 @@ fn text_lines(value: &Value, label: Option<&str>, lines: &mut Vec<String>) {
                 text_lines(value, Some(key), lines);
             }
         }
+        Value::Array(items) if items.is_empty() => (),
         Value::Array(items) if items.iter().all(is_scalar) => {
             lines.push(prefixed(items.iter().map(scalar_text).collect()));
         }
@@ -439,6 +587,7 @@ fn table_section(value: &Value, title: &str, output: &mut String) {
                 table_section(value, key, output);
             }
         }
+        Value::Array(items) if items.is_empty() => (),
         Value::Array(items) if items.iter().all(|item| matches!(item, Value::Object(_))) => {
             let mut headers: Vec<String> = Vec::new();
             for item in items {

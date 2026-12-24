@@ -126,7 +126,7 @@ fn apply_and_verify_manifest_with_text_output() {
         stdout.starts_with(&format!("source.pdf\t{sha256}\tout/signed.pdf\t")),
         "{stdout}"
     );
-    assert!(stdout.ends_with("\t1\t2\n"), "{stdout}");
+    assert!(stdout.ends_with("\t1\t2\ttrue\tfalse\n"), "{stdout}");
 }
 
 #[test]
@@ -413,8 +413,10 @@ fn apply_is_byte_stable_and_verifies_before_replacing_output() {
         manifest["expected_output_sha256"] =
             json!(report["OutputSha256"].as_str().unwrap().to_uppercase());
     });
-    assert_eq!(run_json(directory.path(), VERIFY), report);
-    assert_eq!(run_json(directory.path(), APPLY), report);
+    let mut pinned_report = report.clone();
+    pinned_report["OutputShaPinned"] = json!(true);
+    assert_eq!(run_json(directory.path(), VERIFY), pinned_report);
+    assert_eq!(run_json(directory.path(), APPLY), pinned_report);
 
     change_manifest(directory.path(), |manifest| {
         manifest["expected_output_sha256"] = json!("0".repeat(64));
@@ -501,7 +503,7 @@ fn has_poppler(tool: &str) -> bool {
 }
 
 #[test]
-fn renders_pages_replaces_stale_files_and_protects_input() {
+fn renders_pages_keeps_untracked_files_and_protects_input() {
     if !has_poppler("pdftoppm") {
         return;
     }
@@ -509,7 +511,7 @@ fn renders_pages_replaces_stale_files_and_protects_input() {
     let dir = directory.path();
     create_pdf(&dir.join("-source.pdf"));
     fs::create_dir(dir.join("png")).unwrap();
-    fs::write(dir.join("png/page-999.png"), b"stale").unwrap();
+    fs::write(dir.join("png/page-999.png"), b"keep").unwrap();
     fs::write(dir.join("png/unrelated.png"), b"keep").unwrap();
     let report = run_json(
         dir,
@@ -531,7 +533,9 @@ fn renders_pages_replaces_stale_files_and_protects_input() {
         image::image_dimensions(dir.join("png/page-001.png")).unwrap(),
         (612, 792)
     );
-    assert!(!dir.join("png/page-999.png").exists());
+    let described = run_json(dir, &["pdf", "describe-pdf", "--pdf-file=-source.pdf"]);
+    assert_eq!(report["Sha256"], described["Sha256"]);
+    assert_eq!(fs::read(dir.join("png/page-999.png")).unwrap(), b"keep");
     assert_eq!(fs::read(dir.join("png/unrelated.png")).unwrap(), b"keep");
 
     let input_path = dir.join("png/page-001.png");
@@ -644,7 +648,7 @@ fn minimal_png_header(width: u32, height: u32) -> Vec<u8> {
 }
 
 #[test]
-fn rejects_symlink_and_dangling_symlink_outputs_and_preserves_stale_render_symlinks() {
+fn rejects_symlink_and_dangling_symlink_outputs_and_preserves_render_symlinks() {
     use std::os::unix::fs::symlink;
 
     let directory = tempfile::tempdir().unwrap();
@@ -674,7 +678,6 @@ fn rejects_symlink_and_dangling_symlink_outputs_and_preserves_stale_render_symli
         fs::create_dir(dir.join("png")).unwrap();
         fs::write(dir.join("keep-target.png"), b"important").unwrap();
         symlink("../keep-target.png", dir.join("png/page-998.png")).unwrap();
-        fs::write(dir.join("png/page-999.png"), b"stale").unwrap();
         run_json(
             dir,
             &[
@@ -688,7 +691,6 @@ fn rejects_symlink_and_dangling_symlink_outputs_and_preserves_stale_render_symli
                 "72",
             ],
         );
-        assert!(!dir.join("png/page-999.png").exists());
         assert!(
             fs::symlink_metadata(dir.join("png/page-998.png"))
                 .unwrap()
@@ -1385,4 +1387,771 @@ fn golden_packet_output_sha256_is_byte_stable() {
     assert_eq!(report["OutputSha256"], EXPECTED_OUTPUT_SHA256);
     assert_eq!(report["OutputBytes"], 1334);
     assert_eq!(run_json(dir, VERIFY), report);
+}
+
+fn assert_code(directory: &Path, args: &[&str], expected: i32, needle: &str) {
+    let (code, stdout, stderr) = run(directory, args);
+    assert_eq!(code, expected, "{args:?}: {stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains(needle), "missing {needle:?} in {stderr:?}");
+}
+
+/// Upgrades the manifest to schema 2, pins the current source, and replaces the operations.
+fn use_schema_2(directory: &Path, operations: Value) {
+    let source = run_json(directory, DESCRIBE);
+    change_manifest(directory, |manifest| {
+        manifest["schema"] = json!(2);
+        manifest["expected_source_sha256"] = source["Sha256"].clone();
+        manifest["operations"] = operations;
+    });
+}
+
+fn resource<'a>(document: &'a Document, category: &str, name: &str) -> &'a Object {
+    let page = document.get_pages()[&1];
+    document
+        .get_dictionary(page)
+        .and_then(|page| page.get(b"Resources"))
+        .and_then(Object::as_dict)
+        .and_then(|resources| resources.get(category.as_bytes()))
+        .and_then(Object::as_dict)
+        .and_then(|category| category.get(name.as_bytes()))
+        .unwrap()
+}
+
+/// Renders page 1 of the output at 72 dpi.
+fn render_output(directory: &Path) -> image::RgbImage {
+    run_json(
+        directory,
+        &[
+            "pdf",
+            "render-pages",
+            "--pdf-file",
+            "out/signed.pdf",
+            "--output-dir",
+            "rendered",
+            "--dpi",
+            "72",
+        ],
+    );
+    image::open(directory.join("rendered/page-001.png"))
+        .unwrap()
+        .into_rgb8()
+}
+
+fn assert_color(image: &image::RgbImage, x: u32, y: u32, expected: [u8; 3], context: &str) {
+    let actual = image.get_pixel(x, y).0;
+    assert!(
+        actual
+            .iter()
+            .zip(expected)
+            .all(|(&actual, expected)| actual.abs_diff(expected) <= 12),
+        "{context}: pixel ({x}, {y}) is {actual:?}, expected {expected:?}"
+    );
+}
+
+const RED: [u8; 3] = [255, 0, 0];
+const GREEN: [u8; 3] = [0, 255, 0];
+const BLUE: [u8; 3] = [0, 0, 255];
+const YELLOW: [u8; 3] = [255, 255, 0];
+const BLACK: [u8; 3] = [0, 0, 0];
+const WHITE: [u8; 3] = [255, 255, 255];
+
+/// Red, green, blue and yellow quadrants in reading order.
+fn quadrants(width: u32, height: u32) -> image::RgbImage {
+    image::RgbImage::from_fn(width, height, |x, y| {
+        image::Rgb(match (x < width / 2, y < height / 2) {
+            (true, true) => RED,
+            (false, true) => GREEN,
+            (true, false) => BLUE,
+            (false, false) => YELLOW,
+        })
+    })
+}
+
+fn jpeg_with_orientation(image: &image::DynamicImage, orientation: u8) -> Vec<u8> {
+    let mut encoded = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, 95)
+        .encode_image(image)
+        .unwrap();
+    let mut exif = b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0".to_vec();
+    exif.extend_from_slice(&[orientation, 0, 0, 0, 0, 0, 0]);
+    let mut bytes = encoded[..2].to_vec();
+    bytes.extend_from_slice(&[0xff, 0xe1]);
+    bytes.extend_from_slice(&(exif.len() as u16 + 2).to_be_bytes());
+    bytes.extend_from_slice(&exif);
+    bytes.extend_from_slice(&encoded[2..]);
+    bytes
+}
+
+#[test]
+fn golden_schema_2_output_sha256_is_byte_stable() {
+    const EXPECTED_OUTPUT_SHA256: &str =
+        "3199cdeab19968ad79aef172870dcf594bdc957c4d509166688a9ed8ad08348c";
+
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    packet(dir);
+    fs::copy(font_fixture(), dir.join("boxes.ttf")).unwrap();
+    use_schema_2(
+        dir,
+        json!([
+            {"type": "image", "page": 1, "path": "signature.png", "x": 100, "y": 200, "width": 120, "height": 60},
+            {"type": "text", "page": 1, "text": "Date: 2026/08/28", "x": 100, "y": 180, "size": 9},
+            {"type": "text", "page": 1, "text": "署名 OA", "x": 100, "y": 160, "font": "boxes.ttf"}
+        ]),
+    );
+    change_manifest(dir, |manifest| {
+        manifest["expected_output_sha256"] = json!(EXPECTED_OUTPUT_SHA256);
+    });
+    let report = run_json(dir, APPLY);
+    assert_eq!(report["OutputShaPinned"], true);
+    assert_eq!(report["Warnings"], json!([]));
+    assert_eq!(run_json(dir, VERIFY), report);
+}
+
+fn font_fixture() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/boxes.ttf")
+}
+
+#[test]
+fn check_manifest_predicts_the_output_without_writing() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    packet(dir);
+    let check = &[
+        "manifest",
+        "check-manifest",
+        "--manifest-file",
+        "manifest.json",
+    ];
+    let checked = run_json(dir, check);
+    assert!(!dir.join("out").exists());
+    assert_eq!(checked["SourceShaPinned"], true);
+    assert_eq!(checked["OutputShaPinned"], false);
+    assert_eq!(run_json(dir, APPLY), checked);
+
+    change_manifest(dir, |manifest| manifest["max_output_bytes"] = json!(200));
+    assert_target(dir, check, "output is too large");
+    change_manifest(dir, |manifest| manifest["expected_sha"] = json!("typo"));
+    assert_target(dir, check, "unknown field `expected_sha`");
+}
+
+#[test]
+fn describe_schema_prints_a_json_schema() {
+    let directory = tempfile::tempdir().unwrap();
+    let schema = run_json(directory.path(), &["manifest", "describe-schema"]);
+    assert_eq!(
+        schema["$schema"],
+        "https://json-schema.org/draft/2020-12/schema"
+    );
+    assert_eq!(schema["additionalProperties"], false);
+}
+
+#[test]
+fn signed_sources_require_an_opt_in() {
+    type Edit = fn(&mut Document, lopdf::ObjectId);
+    let edits: [Edit; 3] = [
+        |document, _| {
+            let form = document.add_object(dictionary! { "SigFlags" => 3 });
+            document.catalog_mut().unwrap().set("AcroForm", form);
+        },
+        |document, _| {
+            document.add_object(dictionary! { "Type" => "Sig" });
+        },
+        |document, _| {
+            document.add_object(dictionary! {
+                "FT" => "Sig",
+                "V" => dictionary! {
+                    "ByteRange" => vec![0.into(), 1.into()],
+                    "Contents" => Object::string_literal("x"),
+                },
+            });
+        },
+    ];
+    for edit in edits {
+        let directory = tempfile::tempdir().unwrap();
+        let dir = directory.path();
+        packet(dir);
+        edit_pdf(&dir.join("source.pdf"), edit);
+        let source = run_json(dir, DESCRIBE);
+        change_manifest(dir, |manifest| {
+            manifest["expected_source_sha256"] = source["Sha256"].clone();
+        });
+        assert_target(dir, APPLY, "digitally signed");
+        assert!(!dir.join("out").exists());
+        change_manifest(dir, |manifest| {
+            manifest["allow_invalidating_signatures"] = json!(true);
+        });
+        let report = run_json(dir, APPLY);
+        assert_eq!(
+            report["Warnings"],
+            json!(["digital signatures of the source are invalid in the output"])
+        );
+        assert_eq!(run_json(dir, VERIFY), report);
+    }
+
+    // An empty signature field is not a signature.
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    packet(dir);
+    edit_pdf(&dir.join("source.pdf"), |document, _| {
+        document.add_object(dictionary! { "FT" => "Sig", "T" => Object::string_literal("s") });
+    });
+    let source = run_json(dir, DESCRIBE);
+    change_manifest(dir, |manifest| {
+        manifest["expected_source_sha256"] = source["Sha256"].clone();
+    });
+    assert_eq!(run_json(dir, APPLY)["Warnings"], json!([]));
+}
+
+#[test]
+fn warns_about_overlays_outside_the_visible_box() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    packet(dir);
+    change_manifest(dir, |manifest| {
+        manifest["operations"] = json!([
+            {"type": "image", "page": 1, "path": "signature.png", "x": 0, "y": 0, "width": 612, "height": 792},
+            {"type": "image", "page": 1, "path": "signature.png", "x": 600, "y": 0, "width": 20, "height": 20},
+            {"type": "text", "page": 1, "text": "gone", "x": 10, "y": 800},
+            {"type": "text", "page": 1, "text": "WWWWWWWWWW", "x": 550, "y": 100}
+        ]);
+    });
+    let report = run_json(dir, APPLY);
+    assert_eq!(
+        report["Warnings"],
+        json!([
+            "page 1: operation 2 extends beyond the VisibleBox",
+            "page 1: operation 3 lies outside the VisibleBox",
+            "page 1: operation 4 extends beyond the VisibleBox"
+        ])
+    );
+    let (code, stdout, _) = run(dir, &[&["--output", "text"], VERIFY].concat());
+    assert_eq!(code, 0);
+    assert!(
+        stdout.contains("\nWARNINGS\tpage 1: operation 2"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn schema_2_isolates_unbalanced_content_and_draws_black_text() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    packet(dir);
+    fs::copy(font_fixture(), dir.join("boxes.ttf")).unwrap();
+    edit_pdf(&dir.join("source.pdf"), |document, page| {
+        let content = b"q Q Q q q 1 0 0 rg 0.1 0 0 0.1 0 0 cm";
+        let id = document.add_object(Stream::new(Dictionary::new(), content.to_vec()));
+        document
+            .get_dictionary_mut(page)
+            .unwrap()
+            .set("Contents", id);
+    });
+    use_schema_2(
+        dir,
+        json!([
+            {"type": "text", "page": 1, "text": "署", "x": 100, "y": 100, "size": 100, "font": "boxes.ttf"},
+            {"type": "text", "page": 1, "text": "O'Brien `q`", "x": 100, "y": 300, "size": 20}
+        ]),
+    );
+    let report = run_json(dir, APPLY);
+    assert_eq!(
+        report["Warnings"],
+        json!([
+            "page 1: original content has 2 unmatched q and 1 unmatched Q operators; the output compensates"
+        ])
+    );
+    let document = Document::load(dir.join("out/signed.pdf")).unwrap();
+    let page = document.get_pages()[&1];
+    let contents = String::from_utf8(document.get_page_content(page)).unwrap();
+    assert!(
+        contents.split_whitespace().take(3).eq(["q", "q", "q"]),
+        "{contents}"
+    );
+    assert!(contents.contains("cm\n\nQ\nQ\nQ\n"), "{contents}");
+
+    if has_poppler("pdftoppm") {
+        // The box glyph covers 100x80 points above the baseline.
+        let image = render_output(dir);
+        assert_color(&image, 105, 792 - 105, BLACK, "glyph");
+        assert_color(&image, 195, 792 - 175, BLACK, "glyph");
+        assert_color(&image, 150, 792 - 185, WHITE, "above glyph");
+    }
+    if has_poppler("pdftotext") {
+        let extracted = Command::new("pdftotext")
+            .args(["-enc", "UTF-8", "out/signed.pdf", "-"])
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        let text = String::from_utf8(extracted.stdout).unwrap();
+        assert!(text.contains("O'Brien `q`"), "{text}");
+        assert!(text.contains('署'), "{text}");
+    }
+
+    // A state operator that is injected into the isolating stream is detected.
+    edit_pdf(&dir.join("out/signed.pdf"), |document, page| {
+        let id = document
+            .get_dictionary(page)
+            .and_then(|page| page.get(b"Contents"))
+            .and_then(Object::as_array)
+            .unwrap()[0]
+            .as_reference()
+            .unwrap();
+        document
+            .get_object_mut(id)
+            .and_then(Object::as_stream_mut)
+            .unwrap()
+            .set_plain_content(b"q\n".to_vec());
+    });
+    assert_target(dir, VERIFY, "original content streams were modified");
+}
+
+#[test]
+fn schema_2_embeds_and_verifies_font_subsets() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    packet(dir);
+    fs::copy(font_fixture(), dir.join("boxes.ttf")).unwrap();
+    use_schema_2(
+        dir,
+        json!([
+            {"type": "text", "page": 1, "text": "署名", "x": 50, "y": 50, "font": "boxes.ttf"},
+            {"type": "text", "page": 1, "text": "plain", "x": 50, "y": 70},
+            {"type": "text", "page": 1, "text": "A O", "x": 50, "y": 90, "font": "./boxes.ttf"}
+        ]),
+    );
+    run_json(dir, APPLY);
+    run_json(dir, VERIFY);
+    let output = dir.join("out/signed.pdf");
+    let document = Document::load(&output).unwrap();
+    let font = document
+        .get_dictionary(
+            resource(&document, "Font", "DPFont")
+                .as_reference()
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(font.get(b"Subtype").unwrap().as_name().unwrap(), b"Type0");
+    let to_unicode = font.get(b"ToUnicode").unwrap().as_reference().unwrap();
+
+    edit_pdf(&output, |document, _| {
+        let stream = document
+            .get_object_mut(to_unicode)
+            .and_then(Object::as_stream_mut)
+            .unwrap();
+        let cmap = String::from_utf8(stream.get_plain_content().unwrap()).unwrap();
+        assert!(cmap.contains("<7F72>"), "{cmap}");
+        stream.set_plain_content(cmap.replace("<7F72>", "<0041>").into_bytes());
+    });
+    assert_target(
+        dir,
+        VERIFY,
+        "operation 1 resource DPFont is missing or invalid",
+    );
+
+    change_manifest(dir, |manifest| {
+        manifest["operations"][0]["text"] = json!("契約");
+    });
+    assert_target(dir, APPLY, "font has no glyph for U+5951");
+    change_manifest(dir, |manifest| {
+        manifest["operations"][0]["text"] = json!("署名");
+        manifest["output"] = json!("boxes.ttf");
+    });
+    assert_target(dir, APPLY, "output must not refer to input file boxes.ttf");
+}
+
+#[test]
+fn schema_2_shares_images_and_keeps_jpeg_and_gray_data() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    packet(dir);
+    let photo = image::DynamicImage::ImageRgb8(quadrants(64, 64));
+    fs::write(dir.join("photo.jpg"), jpeg_with_orientation(&photo, 1)).unwrap();
+    fs::write(dir.join("copy.jpg"), jpeg_with_orientation(&photo, 3)).unwrap();
+    image::GrayImage::from_pixel(8, 8, image::Luma([128]))
+        .save(dir.join("gray.png"))
+        .unwrap();
+    let place = |path: &str, x: u32| json!({"type": "image", "page": 1, "path": path, "x": x, "y": 100, "width": 50, "height": 50});
+    use_schema_2(
+        dir,
+        json!([
+            place("photo.jpg", 0),
+            place("photo.jpg", 100),
+            place("copy.jpg", 200),
+            place("gray.png", 300)
+        ]),
+    );
+    run_json(dir, APPLY);
+    run_json(dir, VERIFY);
+    let output = dir.join("out/signed.pdf");
+    let document = Document::load(&output).unwrap();
+    let id = |name| resource(&document, "XObject", name).as_reference().unwrap();
+    assert_eq!(id("DPImg1"), id("DPImg2"));
+    assert_eq!(id("DPImg1"), id("DPImg3"));
+    let stream = |name| document.get_object(id(name)).unwrap().as_stream().unwrap();
+    assert_eq!(stream("DPImg1").filters().unwrap(), [b"DCTDecode"]);
+    assert!(
+        !stream("DPImg1")
+            .content
+            .windows(4)
+            .any(|bytes| bytes == b"Exif")
+    );
+    let color_space = stream("DPImg4").dict.get(b"ColorSpace").unwrap();
+    assert_eq!(color_space.as_name().unwrap(), b"DeviceGray");
+
+    let jpeg = id("DPImg1");
+    edit_pdf(&output, |document, _| {
+        let stream = document
+            .get_object_mut(jpeg)
+            .and_then(Object::as_stream_mut)
+            .unwrap();
+        let last = stream.content.len() - 3;
+        stream.content[last] ^= 1;
+    });
+    assert_target(
+        dir,
+        VERIFY,
+        "operation 1 resource DPImg1 is missing or invalid",
+    );
+}
+
+#[test]
+fn schema_2_applies_exif_orientation() {
+    if !has_poppler("pdftoppm") {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    packet(dir);
+    let upright = image::DynamicImage::ImageRgb8(quadrants(64, 32));
+    for orientation in 1..=8 {
+        // Stores the image so that applying the orientation makes it upright.
+        let stored = match orientation {
+            1 => upright.clone(),
+            2 => upright.fliph(),
+            3 => upright.rotate180(),
+            4 => upright.flipv(),
+            5 => upright.rotate90().fliph(),
+            6 => upright.rotate270(),
+            7 => upright.rotate90().flipv(),
+            _ => upright.rotate90(),
+        };
+        fs::write(
+            dir.join("photo.jpg"),
+            jpeg_with_orientation(&stored, orientation),
+        )
+        .unwrap();
+        use_schema_2(
+            dir,
+            json!([{"type": "image", "page": 1, "path": "photo.jpg", "x": 100, "y": 392, "width": 200, "height": 100}]),
+        );
+        run_json(dir, APPLY);
+        run_json(dir, VERIFY);
+        let image = render_output(dir);
+        let context = format!("orientation {orientation}");
+        for (x, y, color) in [
+            (150, 325, RED),
+            (250, 325, GREEN),
+            (150, 375, BLUE),
+            (250, 375, YELLOW),
+        ] {
+            assert_color(&image, x, y, color, &context);
+        }
+        assert_color(&image, 90, 350, WHITE, &context);
+        assert_color(&image, 200, 290, WHITE, &context);
+    }
+}
+
+#[test]
+fn display_coordinates_place_overlays_upright_on_rotated_pages() {
+    if !has_poppler("pdftoppm") {
+        return;
+    }
+    for rotation in [0, 90, 180, 270] {
+        let directory = tempfile::tempdir().unwrap();
+        let dir = directory.path();
+        packet(dir);
+        fs::copy(font_fixture(), dir.join("boxes.ttf")).unwrap();
+        quadrants(40, 20).save(dir.join("quadrants.png")).unwrap();
+        edit_pdf(&dir.join("source.pdf"), |document, page| {
+            let dict = document.get_dictionary_mut(page).unwrap();
+            dict.set("Rotate", rotation);
+            dict.set("UserUnit", 2);
+            dict.set(
+                "CropBox",
+                vec![50.into(), 60.into(), 250.into(), 360.into()],
+            );
+        });
+        use_schema_2(
+            dir,
+            json!([
+                {"type": "image", "page": 1, "path": "quadrants.png", "x": 40, "y": 20, "width": 200, "height": 100},
+                {"type": "text", "page": 1, "text": "署", "x": 40, "y": 200, "size": 100, "font": "boxes.ttf"}
+            ]),
+        );
+        change_manifest(dir, |manifest| {
+            manifest["coordinate_space"] = json!("display");
+        });
+        assert_eq!(run_json(dir, APPLY)["Warnings"], json!([]));
+        run_json(dir, VERIFY);
+        run_json(
+            dir,
+            &[
+                "pdf",
+                "render-pages",
+                "--pdf-file",
+                "out/signed.pdf",
+                "--output-dir",
+                "rendered",
+                "--dpi",
+                "72",
+            ],
+        );
+        let full = image::open(dir.join("rendered/page-001.png"))
+            .unwrap()
+            .into_rgb8();
+        // pdftoppm draws the MediaBox, so the CropBox is located on the rotated page.
+        let scale = full.width().max(full.height()) as f64 / 792.0;
+        let (left, bottom, width, height) = match rotation {
+            0 => (50.0, 60.0, 200.0, 300.0),
+            90 => (60.0, 612.0 - 250.0, 300.0, 200.0),
+            180 => (612.0 - 250.0, 792.0 - 360.0, 200.0, 300.0),
+            _ => (792.0 - 360.0, 50.0, 300.0, 200.0),
+        };
+        let page_height = f64::from(full.height()) / scale;
+        let context = format!("rotation {rotation} of {width}x{height}");
+        for (x, y, color) in [
+            (90.0, 95.0, RED),
+            (190.0, 95.0, GREEN),
+            (90.0, 45.0, BLUE),
+            (190.0, 45.0, YELLOW),
+            (30.0, 70.0, WHITE),
+            (50.0, 210.0, BLACK),
+            (130.0, 270.0, BLACK),
+            (90.0, 290.0, WHITE),
+        ] {
+            // Two display points are one user space unit.
+            let column = (left + x / 2.0) * scale;
+            let row = (page_height - bottom - y / 2.0) * scale;
+            assert_color(&full, column as u32, row as u32, color, &context);
+        }
+    }
+}
+
+#[test]
+fn render_removes_only_unchanged_files_of_the_previous_render() {
+    if !has_poppler("pdftoppm") {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    create_multi_page_pdf(&dir.join("long.pdf"), 4, true);
+    create_multi_page_pdf(&dir.join("short.pdf"), 1, true);
+    let render = |pdf| {
+        [
+            "pdf",
+            "render-pages",
+            "--pdf-file",
+            pdf,
+            "--output-dir",
+            "png",
+            "--dpi",
+            "72",
+        ]
+    };
+    run_json(dir, &render("long.pdf"));
+    fs::write(dir.join("png/page-003.png"), b"edited").unwrap();
+    fs::write(dir.join("png/page-009.png"), b"foreign").unwrap();
+    run_json(dir, &render("short.pdf"));
+    let mut names = fs::read_dir(dir.join("png"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "page-001.png",
+            "page-003.png",
+            "page-009.png",
+            "page.manifest.json"
+        ]
+    );
+
+    fs::write(dir.join("png/page.manifest.json"), b"{\"mine\": 1}").unwrap();
+    assert_target(dir, &render("long.pdf"), "not a render tracking file");
+    assert_eq!(
+        fs::read(dir.join("png/page.manifest.json")).unwrap(),
+        b"{\"mine\": 1}"
+    );
+}
+
+#[test]
+fn render_timeout_stops_pdftoppm() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    create_pdf(&dir.join("source.pdf"));
+    fs::create_dir(dir.join("bin")).unwrap();
+    let fake = dir.join("bin/pdftoppm");
+    fs::write(&fake, "#!/bin/sh\nexec sleep 60\n").unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let started = std::time::Instant::now();
+    let output = Command::new(env!("CARGO_BIN_EXE_document-packet"))
+        .current_dir(dir)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                dir.join("bin").display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .args([
+            "pdf",
+            "render-pages",
+            "--pdf-file",
+            "source.pdf",
+            "--output-dir",
+            "png",
+            "--timeout-seconds",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(254));
+    assert!(started.elapsed() < std::time::Duration::from_secs(30));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("did not finish within 1 seconds"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read_dir(dir.join("png")).unwrap().count(), 0);
+
+    let args = |seconds| {
+        [
+            "pdf",
+            "render-pages",
+            "--pdf-file",
+            "source.pdf",
+            "--output-dir",
+            "png",
+            "--timeout-seconds",
+            seconds,
+        ]
+    };
+    assert_code(dir, &args("0"), 252, "between 1 and 86400");
+}
+
+#[test]
+fn errors_follow_the_output_format() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    for (arguments, code, name, message) in [
+        (
+            &["pdf", "describe-pdf", "--pdf-file", "missing.pdf"][..],
+            254,
+            "Target",
+            "missing.pdf: ",
+        ),
+        (
+            &["pdf", "describe-pdf"],
+            252,
+            "Usage",
+            "the following required arguments",
+        ),
+    ] {
+        for output in [&[][..], &["--output", "json"], &["--output=json"]] {
+            let (actual, stdout, stderr) = run(dir, &[arguments, output].concat());
+            assert_eq!(actual, code);
+            assert!(stdout.is_empty());
+            let error: Value = serde_json::from_str(&stderr).unwrap();
+            assert_eq!(error["Error"]["Code"], name);
+            assert_eq!(error["Error"]["ExitCode"], code);
+            assert!(
+                error["Error"]["Message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(message),
+                "{stderr}"
+            );
+        }
+        let (actual, _, stderr) = run(dir, &[arguments, &["--output", "text"]].concat());
+        assert_eq!(actual, code);
+        assert!(stderr.starts_with(&format!("error: {message}")), "{stderr}");
+    }
+}
+
+#[test]
+fn errors_do_not_reveal_parameter_file_contents() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    create_pdf(&dir.join("source.pdf"));
+    fs::write(dir.join("secret.txt"), "hunter2\nsecond line\n").unwrap();
+    fs::write(dir.join("binary.txt"), b"hunter2\xff").unwrap();
+    fs::write(dir.join("hunter2\nsecond line"), b"not a directory").unwrap();
+    for (arguments, code) in [
+        (
+            &["pdf", "describe-pdf", "--pdf-file", "file://secret.txt"][..],
+            254,
+        ),
+        (
+            &["pdf", "describe-pdf", "--pdf-file", "file://binary.txt"],
+            252,
+        ),
+        (
+            &[
+                "manifest",
+                "apply-manifest",
+                "--manifest-file",
+                "file://secret.txt",
+            ],
+            254,
+        ),
+        (
+            &[
+                "pdf",
+                "render-pages",
+                "--pdf-file",
+                "source.pdf",
+                "--output-dir",
+                "file://secret.txt",
+            ],
+            255,
+        ),
+        (
+            &[
+                "pdf",
+                "render-pages",
+                "--pdf-file",
+                "source.pdf",
+                "--output-dir",
+                "png",
+                "--prefix",
+                "file://secret.txt",
+            ],
+            252,
+        ),
+        (
+            &[
+                "pdf",
+                "render-pages",
+                "--pdf-file",
+                "source.pdf",
+                "--output-dir",
+                "png",
+                "--dpi",
+                "file://secret.txt",
+            ],
+            252,
+        ),
+    ] {
+        let (actual, stdout, stderr) = run(dir, arguments);
+        assert_eq!(actual, code, "{arguments:?}: {stderr}");
+        assert!(stdout.is_empty(), "{stdout}");
+        assert!(!stderr.contains("hunter2"), "{stderr}");
+        assert!(stderr.contains("txt"), "{stderr}");
+    }
 }
