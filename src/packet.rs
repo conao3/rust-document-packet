@@ -748,25 +748,32 @@ fn canonicalize_direct_object(
             .collect::<Result<Vec<_>>>()
             .map(CanonicalObject::Array),
         Object::Dictionary(dictionary) => Ok(CanonicalObject::Dictionary(canonicalize_dictionary(
-            document, dictionary, None, active,
+            document,
+            dictionary,
+            |_| false,
+            active,
         )?)),
         Object::Stream(stream) => Ok(CanonicalObject::Stream {
-            dict: canonicalize_dictionary(document, &stream.dict, Some(b"Length"), active)?,
+            dict: canonicalize_dictionary(document, &stream.dict, is_length, active)?,
             content: stream.content.clone(),
         }),
         Object::Reference(_) => unreachable!("indirect references are resolved before dispatch"),
     }
 }
 
+fn is_length(key: &[u8]) -> bool {
+    key == b"Length"
+}
+
 fn canonicalize_dictionary(
     document: &Document,
     dictionary: &Dictionary,
-    skip_key: Option<&[u8]>,
+    skip: impl Fn(&[u8]) -> bool,
     active: &mut Vec<ObjectId>,
 ) -> Result<BTreeMap<Vec<u8>, CanonicalObject>> {
     let mut entries = BTreeMap::new();
     for (key, value) in dictionary {
-        if skip_key == Some(key.as_slice()) {
+        if skip(key) {
             continue;
         }
         let canonical = canonicalize_object(document, value, active)?;
@@ -782,7 +789,7 @@ fn snapshot_stream(document: &Document, object: &Object) -> Result<StreamSnapsho
         .as_stream()
         .map_err(Error::target)?;
     Ok(StreamSnapshot {
-        dict: canonicalize_dictionary(document, &stream.dict, Some(b"Length"), &mut Vec::new())?,
+        dict: canonicalize_dictionary(document, &stream.dict, is_length, &mut Vec::new())?,
         content: stream.content.clone(),
     })
 }
@@ -794,28 +801,28 @@ fn has_non_null_entry(document: &Document, dictionary: &Dictionary, key: &[u8]) 
     }
 }
 
+/// The page resources outside the categories that overlays add to.
+fn other_resources(
+    document: &Document,
+    resources: &Dictionary,
+) -> Result<BTreeMap<Vec<u8>, CanonicalObject>> {
+    let is_overlay_category = |key: &[u8]| key == b"Font" || key == b"XObject";
+    canonicalize_dictionary(document, resources, is_overlay_category, &mut Vec::new())
+}
+
 fn snapshot_page(document: &Document, page_id: ObjectId) -> Result<PageSnapshot> {
     let contents = page_contents(document, page_id)?
         .iter()
         .map(|object| snapshot_stream(document, object))
         .collect::<Result<Vec<_>>>()?;
     let resources = cloned_page_resources(document, page_id)?;
-    let mut other_resources = BTreeMap::new();
-    for (key, value) in &resources {
-        if key == b"Font" || key == b"XObject" {
-            continue;
-        }
-        let canonical = canonicalize_object(document, value, &mut Vec::new())?;
-        if canonical != CanonicalObject::Null {
-            other_resources.insert(key.clone(), canonical);
-        }
-    }
+    let other_resources = other_resources(document, &resources)?;
     let had_font_dict = has_non_null_entry(document, &resources, b"Font")?;
     let font_dict = nested_dictionary(document, &resources, b"Font")?;
-    let fonts = canonicalize_dictionary(document, &font_dict, None, &mut Vec::new())?;
+    let fonts = canonicalize_dictionary(document, &font_dict, |_| false, &mut Vec::new())?;
     let had_xobject_dict = has_non_null_entry(document, &resources, b"XObject")?;
     let xobject_dict = nested_dictionary(document, &resources, b"XObject")?;
-    let xobjects = canonicalize_dictionary(document, &xobject_dict, None, &mut Vec::new())?;
+    let xobjects = canonicalize_dictionary(document, &xobject_dict, |_| false, &mut Vec::new())?;
     Ok(PageSnapshot {
         contents,
         other_resources,
@@ -1131,6 +1138,8 @@ fn verify_page(
         .ok_or_else(|| Error::target("missing overlay content streams"))?;
     let resources = cloned_page_resources(document, page)?;
 
+    // Assets and the objects that already matched them, so that reused images are decoded once.
+    let mut verified = BTreeSet::new();
     for (overlay, object) in overlays.iter().zip(&contents[start..]) {
         let stream = resolve_object(document, object)?
             .as_stream()
@@ -1147,7 +1156,16 @@ fn verify_page(
         let matches = nested_dictionary(document, &resources, category.as_bytes())?
             .get(overlay.resource.as_bytes())
             .is_ok_and(|object| {
-                canonical_asset(document, object).is_ok_and(|asset| asset == *expected)
+                let placement = object.as_reference().ok().map(|id| (overlay.asset, id));
+                if placement.is_some_and(|placement| verified.contains(&placement)) {
+                    return true;
+                }
+                let matches =
+                    canonical_asset(document, object).is_ok_and(|asset| asset == *expected);
+                if matches {
+                    verified.extend(placement);
+                }
+                matches
             });
         if !matches {
             return Err(Error::target(format!(
@@ -1180,70 +1198,31 @@ fn verify_page(
         }
     }
 
-    let mut other_resources = BTreeMap::new();
-    for (key, value) in &resources {
-        if key == b"Font" || key == b"XObject" {
-            continue;
-        }
-        let canonical = canonicalize_object(document, value, &mut Vec::new())?;
-        if canonical != CanonicalObject::Null {
-            other_resources.insert(key.clone(), canonical);
-        }
-    }
-    if other_resources != snapshot.other_resources {
+    if other_resources(document, &resources)? != snapshot.other_resources {
         return Err(Error::target("page Resources were modified"));
     }
 
-    let added = |category| {
-        overlays
+    for (category, had_dictionary, expected) in [
+        ("Font", snapshot.had_font_dict, &snapshot.fonts),
+        ("XObject", snapshot.had_xobject_dict, &snapshot.xobjects),
+    ] {
+        let modified = || Error::target(format!("page {category} resources were modified"));
+        let added = overlays
             .iter()
             .filter(|overlay| assets[overlay.asset].0 == category)
             .map(|overlay| overlay.resource.as_bytes())
-            .collect::<BTreeSet<_>>()
-    };
-    let added_fonts = added("Font");
-    let added_xobjects = added("XObject");
-
-    if added_fonts.is_empty()
-        && !snapshot.had_font_dict
-        && has_non_null_entry(document, &resources, b"Font")?
-    {
-        return Err(Error::target("page Font resources were modified"));
-    }
-    let out_font_dict = nested_dictionary(document, &resources, b"Font")?;
-    let mut preserved_fonts = BTreeMap::new();
-    for (key, value) in &out_font_dict {
-        if added_fonts.contains(key.as_slice()) {
-            continue;
+            .collect::<BTreeSet<_>>();
+        if added.is_empty()
+            && !had_dictionary
+            && has_non_null_entry(document, &resources, category.as_bytes())?
+        {
+            return Err(modified());
         }
-        let canonical = canonicalize_object(document, value, &mut Vec::new())?;
-        if canonical != CanonicalObject::Null {
-            preserved_fonts.insert(key.clone(), canonical);
+        let dictionary = nested_dictionary(document, &resources, category.as_bytes())?;
+        let is_added = |key: &[u8]| added.contains(key);
+        if canonicalize_dictionary(document, &dictionary, is_added, &mut Vec::new())? != *expected {
+            return Err(modified());
         }
-    }
-    if preserved_fonts != snapshot.fonts {
-        return Err(Error::target("page Font resources were modified"));
-    }
-
-    if added_xobjects.is_empty()
-        && !snapshot.had_xobject_dict
-        && has_non_null_entry(document, &resources, b"XObject")?
-    {
-        return Err(Error::target("page XObject resources were modified"));
-    }
-    let out_xobject_dict = nested_dictionary(document, &resources, b"XObject")?;
-    let mut preserved_xobjects = BTreeMap::new();
-    for (key, value) in &out_xobject_dict {
-        if added_xobjects.contains(key.as_slice()) {
-            continue;
-        }
-        let canonical = canonicalize_object(document, value, &mut Vec::new())?;
-        if canonical != CanonicalObject::Null {
-            preserved_xobjects.insert(key.clone(), canonical);
-        }
-    }
-    if preserved_xobjects != snapshot.xobjects {
-        return Err(Error::target("page XObject resources were modified"));
     }
 
     Ok(())

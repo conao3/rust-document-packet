@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use clap::{ArgMatches, Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use document_packet::{
     Dpi, FilePrefix, MANIFEST_JSON_SCHEMA, PacketReport, RenderOptions, ValidatedManifest,
     apply_manifest, check_manifest, inspect_pdf, load_manifest, render_pdf, verify_manifest,
@@ -339,28 +339,63 @@ fn write_stdout(text: &str) -> Result<()> {
     }
 }
 
-/// Finds the output format before the command line is parsed, so that syntax errors use it too.
-fn requested_format(argv: &[OsString]) -> OutputFormat {
+/// Resolves the `file://` values of `--output` before the command line is parsed, so that syntax
+/// errors use the requested format too and each parameter file is read once.
+fn resolve_output_format(argv: &mut [OsString]) -> (OutputFormat, Result<()>) {
     let mut format = OutputFormat::Json;
-    let mut arguments = argv.iter().skip(1).filter_map(|argument| argument.to_str());
-    while let Some(argument) = arguments.next() {
-        let value = match argument.strip_prefix("--output") {
-            Some("") => arguments.next(),
-            Some(rest) => rest.strip_prefix('='),
-            None if argument == "--" => break,
-            None => None,
+    let mut index = 1;
+    while index < argv.len() {
+        let prefix = match argv[index].to_str() {
+            Some("--") => break,
+            Some("--output") => {
+                index += 1;
+                ""
+            }
+            Some(argument) if argument.starts_with("--output=") => "--output=",
+            _ => {
+                index += 1;
+                continue;
+            }
         };
-        if let Some(parsed) = value.and_then(|value| OutputFormat::from_str(value, false).ok()) {
-            format = parsed;
+        let raw = argv
+            .get(index)
+            .and_then(|argument| argument.to_str())
+            .and_then(|argument| argument.strip_prefix(prefix))
+            .map(str::to_string);
+        if let Some(raw) = raw {
+            let is_reference = raw.starts_with("file://");
+            match parse_output_format(&raw) {
+                Ok(parsed) => {
+                    format = parsed;
+                    if is_reference && let Some(value) = parsed.to_possible_value() {
+                        argv[index] = format!("{prefix}{}", value.get_name()).into();
+                    }
+                }
+                Err(error) if is_reference => {
+                    let message = format!("invalid value '{raw}' for '--output': {error}");
+                    return (format, Err(CliError::Usage(message)));
+                }
+                // The parser reports invalid literal values.
+                Err(_) => (),
+            }
         }
+        index += 1;
     }
-    format
+    (format, Ok(()))
+}
+
+/// Omits the value from the error, because the content of a parameter file may be secret.
+fn parse_output_format(raw: &str) -> std::result::Result<OutputFormat, String> {
+    OutputFormat::from_str(&read_value(raw)?, false)
+        .map_err(|_| "must be json, text, or table".to_string())
 }
 
 pub(crate) fn main() -> i32 {
     let argv = std::env::args_os().collect::<Vec<_>>();
-    let format = requested_format(&argv);
-    match run(argv) {
+    reset_stdin_state();
+    let mut resolved = argv.clone();
+    let (format, resolution) = resolve_output_format(&mut resolved);
+    match resolution.and_then(|()| run(&argv, resolved)) {
         Ok(()) => 0,
         Err(error) => {
             error.write_to_stderr(format);
@@ -369,8 +404,7 @@ pub(crate) fn main() -> i32 {
     }
 }
 
-fn run(argv: Vec<OsString>) -> Result<()> {
-    reset_stdin_state();
+fn run(original: &[OsString], argv: Vec<OsString>) -> Result<()> {
     let mut argv = argv
         .into_iter()
         .map(|argument| {
@@ -380,13 +414,21 @@ fn run(argv: Vec<OsString>) -> Result<()> {
         })
         .collect::<Result<Vec<_>>>()?;
     rewrite_help(&mut argv);
-    let cli = match Cli::try_parse_from(&argv) {
-        Ok(cli) => cli,
+    let parsed = Cli::command()
+        .try_get_matches_from(&argv)
+        .and_then(|matches| {
+            let title = table_title(&matches);
+            Cli::from_arg_matches(&matches)
+                .map(|cli| (cli, title))
+                .map_err(|error| error.format(&mut Cli::command()))
+        });
+    let (cli, title) = match parsed {
+        Ok(parsed) => parsed,
         Err(error) => return clap_exit(error),
     };
     let debug = cli.debug && !cli.no_debug;
     if debug {
-        eprintln!("debug: argv {argv:?}");
+        eprintln!("debug: argv {original:?}");
     }
     let value = execute(cli.command, debug)?;
     match cli.output {
@@ -400,7 +442,7 @@ fn run(argv: Vec<OsString>) -> Result<()> {
             }
             write_stdout(&output)
         }
-        OutputFormat::Table => write_stdout(&table(&value, &table_title(&argv))),
+        OutputFormat::Table => write_stdout(&table(&value, &title)),
     }
 }
 
@@ -422,12 +464,6 @@ fn clap_exit(error: clap::Error) -> Result<()> {
         return write_stdout(&error.to_string());
     }
     Err(CliError::Clap(error))
-}
-
-fn leaf_matches(matches: &ArgMatches) -> Option<(&str, &str, &ArgMatches)> {
-    let (command, matches) = matches.subcommand()?;
-    let (leaf, matches) = matches.subcommand()?;
-    Some((command, leaf, matches))
 }
 
 fn pascal_case(kebab: &str) -> String {
@@ -559,10 +595,11 @@ fn text_lines(value: &Value, label: Option<&str>, lines: &mut Vec<String>) {
     }
 }
 
-fn table_title(argv: &[String]) -> String {
-    let matches = Cli::command().ignore_errors(true).get_matches_from(argv);
-    leaf_matches(&matches)
-        .map(|(_, leaf, _)| pascal_case(leaf))
+fn table_title(matches: &ArgMatches) -> String {
+    matches
+        .subcommand()
+        .and_then(|(_, matches)| matches.subcommand_name())
+        .map(pascal_case)
         .unwrap_or_default()
 }
 

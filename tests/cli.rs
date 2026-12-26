@@ -259,10 +259,7 @@ const VERIFY: &[&str] = &[
 const DESCRIBE: &[&str] = &["pdf", "describe-pdf", "--pdf-file", "source.pdf"];
 
 fn assert_target(directory: &Path, args: &[&str], needle: &str) {
-    let (code, stdout, stderr) = run(directory, args);
-    assert_eq!(code, 254, "{args:?}: {stderr}");
-    assert!(stdout.is_empty(), "{stdout}");
-    assert!(stderr.contains(needle), "missing {needle:?} in {stderr:?}");
+    assert_code(directory, args, 254, needle);
 }
 
 #[test]
@@ -620,33 +617,6 @@ fn create_multi_page_pdf(path: &Path, page_count: u32, shared_resources: bool) {
     document.save(path).unwrap();
 }
 
-fn minimal_png_header(width: u32, height: u32) -> Vec<u8> {
-    fn crc32(bytes: &[u8]) -> u32 {
-        let mut crc = 0xffff_ffff_u32;
-        for &byte in bytes {
-            crc ^= u32::from(byte);
-            for _ in 0..8 {
-                crc = if crc & 1 != 0 {
-                    (crc >> 1) ^ 0xedb8_8320
-                } else {
-                    crc >> 1
-                };
-            }
-        }
-        !crc
-    }
-
-    let mut data = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
-    let mut ihdr = Vec::from(&b"IHDR"[..]);
-    ihdr.extend_from_slice(&width.to_be_bytes());
-    ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
-    data.extend_from_slice(&13_u32.to_be_bytes());
-    data.extend_from_slice(&ihdr);
-    data.extend_from_slice(&crc32(&ihdr).to_be_bytes());
-    data
-}
-
 #[test]
 fn rejects_symlink_and_dangling_symlink_outputs_and_preserves_render_symlinks() {
     use std::os::unix::fs::symlink;
@@ -714,11 +684,20 @@ fn supports_extensionless_images_and_rejects_oversized_headers_and_encrypted_pdf
     run_json(dir, APPLY);
     run_json(dir, VERIFY);
 
-    fs::write(dir.join("bomb.png"), minimal_png_header(20_000, 20_000)).unwrap();
+    // Both images are valid, so only the dimension limit can reject the wider one.
+    for width in [16_384, 16_385] {
+        image::RgbImage::new(width, 1)
+            .save(dir.join(format!("{width}.png")))
+            .unwrap();
+    }
     change_manifest(dir, |manifest| {
-        manifest["operations"][0]["path"] = json!("bomb.png");
+        manifest["operations"][0]["path"] = json!("16384.png");
     });
-    assert_target(dir, APPLY, "bomb.png");
+    run_json(dir, APPLY);
+    change_manifest(dir, |manifest| {
+        manifest["operations"][0]["path"] = json!("16385.png");
+    });
+    assert_target(dir, APPLY, "16385.png: Image size exceeds limit");
 
     let oversized_param = dir.join("oversized.txt");
     fs::write(&oversized_param, vec![b'a'; 1024 * 1024 + 16]).unwrap();
@@ -808,7 +787,6 @@ fn verify_detects_original_content_resource_and_pixel_tampering() {
     run_json(dir, VERIFY);
 
     // 1. Modify original content stream bytes
-    fs::write(dir.join("out/signed.pdf"), &clean_output).unwrap();
     edit_pdf(&dir.join("out/signed.pdf"), |document, page| {
         let contents = document
             .get_dictionary(page)
@@ -1304,7 +1282,9 @@ fn cli_flags_crlf_single_stdin_broken_pipe_table_and_pdftoppm_stderr() {
     assert_eq!(first_line.split('\t').count(), 4, "{first_line}");
 
     // BrokenPipe on closed stdout exits 0 without panicking
-    let mut child = Command::new(env!("CARGO_BIN_EXE_document-packet"))
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let pipe_output = Command::new(env!("CARGO_BIN_EXE_document-packet"))
         .current_dir(dir)
         .args([
             "--output",
@@ -1315,12 +1295,9 @@ fn cli_flags_crlf_single_stdin_broken_pipe_table_and_pdftoppm_stderr() {
             "source.pdf",
             "--page-geometry",
         ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
+        .stdout(writer)
+        .output()
         .unwrap();
-    drop(child.stdout.take());
-    let pipe_output = child.wait_with_output().unwrap();
     let pipe_stderr = String::from_utf8_lossy(&pipe_output.stderr);
     assert_eq!(pipe_output.status.code(), Some(0), "{pipe_stderr}");
     assert!(!pipe_stderr.contains("panicked at"), "{pipe_stderr}");
@@ -1365,6 +1342,101 @@ fn cli_flags_crlf_single_stdin_broken_pipe_table_and_pdftoppm_stderr() {
         failed_stderr.contains("Syntax Error: broken xref; Fatal render failure"),
         "{failed_stderr}"
     );
+}
+
+#[test]
+fn output_format_reads_parameter_files_once_and_conceals_their_content() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    create_pdf(&dir.join("source.pdf"));
+    fs::write(dir.join("text.txt"), "text\r\n").unwrap();
+    fs::write(dir.join("secret.txt"), "hunter2\n").unwrap();
+
+    let literal = run(dir, &[&["--output", "text"], DESCRIBE].concat());
+    assert_eq!(literal.0, 0, "{}", literal.2);
+    for format in [
+        &["--output", "file://text.txt"][..],
+        &["--output=file://text.txt"],
+    ] {
+        assert_eq!(run(dir, &[format, DESCRIBE].concat()), literal);
+        assert_eq!(run(dir, &[DESCRIBE, format].concat()), literal);
+        // Syntax errors use the format of the parameter file.
+        let (code, _, stderr) = run(dir, &[format, &["pdf", "describe-pdf"]].concat());
+        assert_eq!(code, 252, "{stderr}");
+        assert!(stderr.starts_with("error: "), "{stderr}");
+    }
+
+    for (format, needle) in [
+        ("file://secret.txt", "must be json, text, or table"),
+        ("file://missing.txt", "missing.txt: No such file"),
+    ] {
+        let args = [&["--debug", "--output", format], DESCRIBE].concat();
+        let (code, stdout, stderr) = run(dir, &args);
+        assert_eq!(code, 252, "{stderr}");
+        assert!(stdout.is_empty(), "{stdout}");
+        assert!(stderr.contains(needle), "{stderr}");
+        assert!(!stderr.contains("hunter2"), "{stderr}");
+        let error: Value = serde_json::from_str(&stderr).unwrap();
+        assert_eq!(error["Error"]["Code"], "Usage");
+    }
+
+    let stdin_format = ["--output", "file:///dev/stdin"];
+    let output = run_with_socket_stdin(dir, &[&stdin_format, DESCRIBE].concat(), "text\n");
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), literal.1);
+    let output = run_with_socket_stdin(
+        dir,
+        &[
+            &stdin_format[..],
+            &["pdf", "describe-pdf", "--pdf-file", "file:///dev/stdin"],
+        ]
+        .concat(),
+        "text\n",
+    );
+    assert_eq!(output.status.code(), Some(252));
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("stdin parameter file can only be used once")
+    );
+}
+
+#[test]
+fn table_output_reads_a_fifo_parameter_once() {
+    use std::time::{Duration, Instant};
+
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    create_pdf(&dir.join("source.pdf"));
+    let fifo = dir.join("once");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_document-packet"))
+        .current_dir(dir)
+        .args(["--output", "table", "pdf", "describe-pdf"])
+        .args(["--pdf-file", "file://once"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    fs::write(&fifo, "source.pdf\n").unwrap();
+    // A second read of the FIFO would block forever.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("the parameter file was read again");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let table = String::from_utf8(output.stdout).unwrap();
+    assert!(table.contains("DescribePdf"), "{table}");
 }
 
 #[test]
@@ -1814,6 +1886,52 @@ fn schema_2_shares_images_and_keeps_jpeg_and_gray_data() {
         VERIFY,
         "operation 1 resource DPImg1 is missing or invalid",
     );
+}
+
+#[test]
+fn verify_checks_every_placement_of_shared_images() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    packet(dir);
+    for (name, value) in [("a.png", 10), ("b.png", 20)] {
+        image::RgbImage::from_pixel(8, 8, image::Rgb([value; 3]))
+            .save(dir.join(name))
+            .unwrap();
+    }
+    let place = |path: &str, x: u32| json!({"type": "image", "page": 1, "path": path, "x": x, "y": 100, "width": 50, "height": 50});
+    use_schema_2(
+        dir,
+        json!([
+            place("a.png", 0),
+            place("a.png", 100),
+            place("b.png", 200),
+            place("b.png", 300)
+        ]),
+    );
+    run_json(dir, APPLY);
+    run_json(dir, VERIFY);
+    let output = dir.join("out/signed.pdf");
+    let clean_output = fs::read(&output).unwrap();
+    // Each redirected name points to an object that an earlier placement matched or will match.
+    for (name, other, needle) in [
+        ("DPImg2", "DPImg3", "operation 2 resource DPImg2"),
+        ("DPImg3", "DPImg1", "operation 3 resource DPImg3"),
+        ("DPImg4", "DPImg1", "operation 4 resource DPImg4"),
+    ] {
+        fs::write(&output, &clean_output).unwrap();
+        edit_pdf(&output, |document, page| {
+            let target = resource(document, "XObject", other).clone();
+            document
+                .get_dictionary_mut(page)
+                .and_then(|page| page.get_mut(b"Resources"))
+                .and_then(Object::as_dict_mut)
+                .and_then(|resources| resources.get_mut(b"XObject"))
+                .and_then(Object::as_dict_mut)
+                .unwrap()
+                .set(name, target);
+        });
+        assert_target(dir, VERIFY, needle);
+    }
 }
 
 #[test]

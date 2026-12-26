@@ -292,36 +292,18 @@ mod tests {
 
     #[test]
     fn rejects_source_output_alias() {
-        let directory = tempfile::tempdir().unwrap();
-        let manifest_path = directory.path().join("manifest.json");
-        fs::write(
-            &manifest_path,
+        let error = validation_error(
             r#"{"schema":1,"source":"same.pdf","output":"same.pdf","operations":[{"type":"text","page":1,"text":"Approved","x":1,"y":1}]}"#,
-        )
-        .unwrap();
-        assert!(
-            load_manifest(&manifest_path)
-                .unwrap_err()
-                .to_string()
-                .contains("source and output")
         );
+        assert!(error.contains("source and output"), "{error}");
     }
 
     #[test]
     fn rejects_non_ascii_text() {
-        let directory = tempfile::tempdir().unwrap();
-        let manifest_path = directory.path().join("manifest.json");
-        fs::write(
-            &manifest_path,
+        let error = validation_error(
             r#"{"schema":1,"source":"in.pdf","output":"out.pdf","operations":[{"type":"text","page":1,"text":"署名","x":1,"y":1}]}"#,
-        )
-        .unwrap();
-        assert!(
-            load_manifest(&manifest_path)
-                .unwrap_err()
-                .to_string()
-                .contains("nonempty printable ASCII")
         );
+        assert!(error.contains("nonempty printable ASCII"), "{error}");
     }
 
     #[test]
@@ -406,6 +388,61 @@ mod tests {
             let error = validation_error(body);
             assert!(error.contains(expected), "{error}");
         }
+    }
+
+    fn validate(body: &str) -> Result<ValidatedManifest> {
+        ValidatedManifest::new(
+            serde_json::from_str(body).unwrap(),
+            Path::new("manifest.json"),
+        )
+    }
+
+    #[test]
+    fn json_schema_extent_minimum_matches_rounding() {
+        let schema: serde_json::Value = serde_json::from_str(MANIFEST_JSON_SCHEMA).unwrap();
+        for (kind, field) in [("image", "width"), ("image", "height"), ("text", "size")] {
+            let minimum = schema["$defs"][kind]["properties"][field]["minimum"]
+                .as_f64()
+                .unwrap();
+            for (extent, accepted) in [(0.0000499, false), (0.00005, true), (0.00006, true)] {
+                assert_eq!(extent >= minimum, accepted, "{field} {extent:e}");
+                let mut operation = match kind {
+                    "image" => {
+                        serde_json::json!({"type":"image","page":1,"path":"a.png","x":1,"y":1,"width":1,"height":1})
+                    }
+                    _ => serde_json::json!({"type":"text","page":1,"text":"ok","x":1,"y":1}),
+                };
+                operation[field] = extent.into();
+                let body = serde_json::json!({
+                    "schema": 1, "source": "in.pdf", "output": "out.pdf", "operations": [operation],
+                });
+                assert_eq!(
+                    validate(&body.to_string()).is_ok(),
+                    accepted,
+                    "{field} {extent:e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn schema_1_accepts_null_for_schema_2_fields() {
+        validate(
+            r#"{"schema":1,"source":"in.pdf","output":"out.pdf","coordinate_space":null,"operations":[{"type":"text","page":1,"text":"ok","x":1,"y":1,"font":null}]}"#,
+        )
+        .unwrap();
+
+        let schema: serde_json::Value = serde_json::from_str(MANIFEST_JSON_SCHEMA).unwrap();
+        let null = serde_json::json!({"type": "null"});
+        let schema_1 = &schema["then"]["properties"];
+        assert_eq!(schema_1["coordinate_space"], null);
+        assert_eq!(schema_1["operations"]["items"]["properties"]["font"], null);
+        let nullable = serde_json::json!(["string", "null"]);
+        assert_eq!(schema["properties"]["coordinate_space"]["type"], nullable);
+        assert_eq!(
+            schema["$defs"]["text"]["properties"]["font"]["type"],
+            nullable
+        );
     }
 
     #[test]
