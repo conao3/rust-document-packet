@@ -1,0 +1,46 @@
+{
+  "base": "0d02ecc0e406495c662cad657c6fb29201296240",
+  "environment": "Codex Cloud VM, Debian 13 x86_64, 4 CPU quota, rustc 1.95.0, pdftoppm 26.05.0, pdftotext 25.03.0",
+  "command": "CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 DOCUMENT_PACKET_REQUIRE_POPPLER=1 cargo test --locked",
+  "timer": "Python perf_counter around each subprocess, dependencies fetched before first run",
+  "runs": 10,
+  "exit_codes": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+  ],
+  "wall_seconds": [
+    90.269672,
+    3.876926,
+    3.9943,
+    3.844145,
+    3.562689,
+    3.605741,
+    4.020111,
+    3.879575,
+    3.283446,
+    3.51933
+  ],
+  "first_build_and_test_seconds": 90.269672,
+  "warm_median_seconds": 3.844145,
+  "warm_range_seconds": [
+    3.283446,
+    4.020111
+  ],
+  "passed_per_run": {
+    "library": 16,
+    "binary": 2,
+    "integration": 35,
+    "doctest": 1
+  },
+  "ignored": 0,
+  "failures": 0,
+  "observed_flakes": []
+}

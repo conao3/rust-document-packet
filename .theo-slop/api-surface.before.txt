@@ -1,0 +1,184 @@
+document_packet 0.1.1 | Unix | 0d02ecc0e406495c662cad657c6fb29201296240
+Public Rust declarations at crate root. Private fields and method bodies omitted.
+
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Error {
+    Target(String),
+    Other(String),
+}
+impl fmt::Display for Error {
+}
+impl std::error::Error for Error {}
+pub type Result<T> = std::result::Result<T, Error>;
+
+pub const MANIFEST_JSON_SCHEMA: &str = include_str!("manifest.schema.json");
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    pub schema: u32,
+    pub source: PathBuf,
+    pub output: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_source_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_output_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_page_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_output_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_bytes: Option<u64>,
+    #[serde(default)]
+    pub allow_invalidating_signatures: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinate_space: Option<CoordinateSpace>,
+    pub operations: Vec<Operation>,
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoordinateSpace {
+    #[default]
+    User,
+    Display,
+}
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Operation {
+    Image {
+        page: u32,
+        path: PathBuf,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    },
+    Text {
+        page: u32,
+        text: String,
+        x: f64,
+        y: f64,
+        #[serde(default = "default_font_size")]
+        size: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        font: Option<PathBuf>,
+    },
+}
+#[derive(Debug, Clone)]
+pub struct ValidatedManifest { /* opaque */
+}
+pub fn load_manifest(path: &Path) -> Result<ValidatedManifest>
+impl ValidatedManifest {
+    pub fn new(manifest: Manifest, manifest_file: &Path) -> Result<Self>
+    pub fn manifest(&self) -> &Manifest
+    pub fn manifest_file(&self) -> &Path
+    pub fn source(&self) -> &Path
+    pub fn output(&self) -> &Path
+    pub fn expected_source_sha256(&self) -> Option<&Sha256Hex>
+    pub fn expected_output_sha256(&self) -> Option<&Sha256Hex>
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct PacketReport {
+    pub source_file: PathBuf,
+    pub source_sha256: Sha256Hex,
+    pub output_file: PathBuf,
+    pub output_sha256: Sha256Hex,
+    pub output_bytes: u64,
+    pub page_count: usize,
+    pub operation_count: usize,
+    pub source_sha_pinned: bool,
+    pub output_sha_pinned: bool,
+    pub warnings: Vec<String>,
+}
+pub fn check_manifest(manifest: &ValidatedManifest) -> Result<PacketReport>
+pub fn apply_manifest(manifest: &ValidatedManifest) -> Result<PacketReport>
+pub fn verify_manifest(manifest: &ValidatedManifest) -> Result<PacketReport>
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct PdfInspection {
+    pub pdf_file: PathBuf,
+    pub sha256: Sha256Hex,
+    pub bytes: u64,
+    pub page_count: usize,
+    pub pages: Vec<PageInspection>,
+}
+#[derive(Debug, Serialize, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct PageInspection {
+    pub page: u32,
+    pub width_points: f64,
+    pub height_points: f64,
+    pub rotation: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub geometry: Option<PageGeometry>,
+}
+#[derive(Debug, Serialize, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct PageGeometry {
+    pub media_box: [f64; 4],
+    pub crop_box: [f64; 4],
+    pub visible_box: [f64; 4],
+    pub user_unit: f64,
+    pub display_width_points: f64,
+    pub display_height_points: f64,
+}
+pub fn inspect_pdf(path: &Path, include_geometry: bool) -> Result<PdfInspection>
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct RenderReport {
+    pub output_dir: PathBuf,
+    pub page_count: usize,
+    pub sha256: Sha256Hex,
+    pub pages: Vec<RenderedPage>,
+}
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct RenderedPage {
+    pub page: u32,
+    pub image_file: PathBuf,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilePrefix(/* opaque */);
+impl FromStr for FilePrefix {
+    type Err = Error;
+}
+impl fmt::Display for FilePrefix {
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dpi(/* opaque */);
+impl FromStr for Dpi {
+    type Err = Error;
+}
+#[derive(Debug, Clone)]
+pub struct RenderOptions {
+    pub prefix: FilePrefix,
+    pub dpi: Dpi,
+    pub timeout: Option<Duration>,
+    pub debug: bool,
+}
+pub fn render_pdf(pdf: &Path, output_dir: &Path, options: &RenderOptions) -> Result<RenderReport>
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
+pub struct Sha256Hex(/* opaque */);
+impl Sha256Hex {
+    pub fn digest(bytes: &[u8]) -> Self
+    pub fn as_str(&self) -> &str
+}
+impl fmt::Display for Sha256Hex {
+}
+impl FromStr for Sha256Hex {
+    type Err = Error;
+}
+
+document-packet [--output json|text|table] [--debug|--no-debug] [-h|--help] [-V|--version]
+  pdf describe-pdf --pdf-file PATH [--page-geometry|--no-page-geometry]
+  pdf render-pages --pdf-file PATH --output-dir PATH [--prefix PREFIX] [--dpi DPI] [--timeout-seconds SECONDS]
+  manifest apply-manifest|check-manifest|verify-manifest --manifest-file PATH
+  manifest describe-schema
+Trailing help is supported at each command level.
+Exit codes 0 success, 252 usage, 254 target, 255 environment.
