@@ -1,0 +1,41 @@
+name: CI (macOS)
+
+'on':
+  schedule:
+    - cron: "3 8 * * 4"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_BUILD_JOBS: '2'
+  RUST_TEST_THREADS: '2'
+
+jobs:
+  macos:
+    name: Rust checks (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@v32.1.1
+      - name: Lint
+        run: nix develop --command cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test
+        env:
+          DOCUMENT_PACKET_REQUIRE_POPPLER: '1'
+        run: nix develop --command cargo test --locked
+
+      - name: Build
+        run: |
+          nix build
+          ./result/bin/document-packet --version
