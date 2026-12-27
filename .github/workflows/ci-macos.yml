@@ -27,6 +27,10 @@ jobs:
           persist-credentials: false
 
       - uses: cachix/install-nix-action@v32.1.1
+      - uses: nix-community/cache-nix-action@v7.0.2
+        with:
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.nix', 'flake.lock') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-
       - name: Lint
         run: nix develop --command cargo clippy --locked --all-targets -- -D warnings
 
